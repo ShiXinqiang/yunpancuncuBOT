@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import AsyncMock, patch
 
 import public_share_bot as bot
 
@@ -33,6 +34,7 @@ class AdvertisementTests(unittest.TestCase):
             "ad:broadcast",
             "ad:broadcast_confirm",
             "ad:broadcast_cancel",
+            "ad:membership_toggle",
         )
         self.assertTrue(all(len(value.encode("utf-8")) <= 64 for value in callback_values))
 
@@ -43,6 +45,23 @@ class PaginationTests(unittest.TestCase):
         callback_values = [button.callback_data for row in keyboard for button in row if button.callback_data]
         self.assertIn("spage:1:share_123", callback_values)
         self.assertIn("spage:3:share_123", callback_values)
+
+
+class MembershipSettingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_membership_is_disabled_for_false_setting(self):
+        with patch.object(bot, "execute_db", AsyncMock(return_value=("false",))):
+            self.assertFalse(await bot.is_membership_required())
+
+    async def test_membership_is_enabled_for_true_setting(self):
+        with patch.object(bot, "execute_db", AsyncMock(return_value=("true",))):
+            self.assertTrue(await bot.is_membership_required())
+
+    def test_membership_requires_both_environment_values(self):
+        with (
+            patch.object(bot, "REQUIRED_GROUP_ID", "-100123"),
+            patch.object(bot, "GROUP_INVITE_LINK", None),
+        ):
+            self.assertFalse(bot.membership_configured())
 
 
 if __name__ == "__main__":

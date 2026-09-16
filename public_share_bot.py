@@ -55,6 +55,7 @@ AD_SLOTS = {
     "file_view": "文件查看页",
     "upload_done": "上传完成页",
 }
+MEMBERSHIP_SETTING_KEY = "membership_required"
 
 
 def parse_admin_ids(raw_value: str) -> set[int]:
@@ -87,8 +88,6 @@ def validate_config() -> None:
         "BOT_TOKEN": BOT_TOKEN,
         "PRIVATE_CHANNEL_ID": PRIVATE_CHANNEL_ID,
         "DATABASE_URL": DATABASE_URL,
-        "REQUIRED_GROUP_ID": REQUIRED_GROUP_ID,
-        "GROUP_INVITE_LINK": GROUP_INVITE_LINK,
     }
     missing = [name for name, value in required.items() if not value]
     if missing:
@@ -192,6 +191,22 @@ def setup_database():
             )
         ''')
         cursor.execute('''
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                setting_key VARCHAR(64) PRIMARY KEY,
+                setting_value TEXT NOT NULL,
+                updated_by BIGINT,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        ''')
+        cursor.execute(
+            '''
+            INSERT INTO bot_settings (setting_key, setting_value)
+            VALUES (%s, 'false')
+            ON CONFLICT (setting_key) DO NOTHING
+            ''',
+            (MEMBERSHIP_SETTING_KEY,),
+        )
+        cursor.execute('''
             INSERT INTO bot_users (user_id)
             SELECT DISTINCT uploader_id FROM files
             ON CONFLICT (user_id) DO NOTHING
@@ -282,6 +297,27 @@ async def track_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         commit=True,
     )
 
+
+async def is_membership_required() -> bool:
+    row = await execute_db(
+        "SELECT setting_value FROM bot_settings WHERE setting_key = %s",
+        (MEMBERSHIP_SETTING_KEY,),
+        fetch_one=True,
+    )
+    return bool(row and row[0].lower() == "true")
+
+
+def membership_configured() -> bool:
+    return bool(REQUIRED_GROUP_ID and GROUP_INVITE_LINK)
+
+
+async def membership_enforced() -> bool:
+    enabled = await is_membership_required()
+    if enabled and not membership_configured():
+        logger.error("入群验证已开启，但缺少 REQUIRED_GROUP_ID 或 GROUP_INVITE_LINK；本次跳过验证。")
+        return False
+    return enabled
+
 # --- 检查用户是否在指定群组 ---
 async def is_user_in_group(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
     try:
@@ -291,6 +327,37 @@ async def is_user_in_group(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> 
         logger.error(f"无法检查用户 {user_id} 的成员资格: {e}")
         return False
 
+
+async def send_membership_prompt(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    target_share_id: Optional[str] = None,
+) -> None:
+    if update.callback_query:
+        try:
+            await update.callback_query.answer("⚠️ 请先加入官方群组。", show_alert=True)
+        except BadRequest:
+            pass
+        return
+
+    bot_username = context.bot_data.get('bot_username', '')
+    retry_url = f"https://t.me/{bot_username}"
+    if target_share_id:
+        retry_url += f"?start={target_share_id}"
+    external_bot_link = "https://t.me/jisou?start=a_849529159"
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🚀 启动机器人", url=external_bot_link)],
+        [InlineKeyboardButton("👉 点击这里加入群组", url=GROUP_INVITE_LINK)],
+        [InlineKeyboardButton("✅ 我已加入，重新验证", url=retry_url)],
+    ])
+    await update.effective_message.reply_text(
+        "⚠️ <b>访问受限</b>\n\n"
+        "请先启动指定机器人并加入官方群组，完成后点击“我已加入，重新验证”。",
+        reply_markup=keyboard,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
+
 # --- 群组验证装饰器 ---
 def require_group_membership(func):
     @functools.wraps(func)
@@ -298,25 +365,12 @@ def require_group_membership(func):
         if not update.effective_user:
             return 
         user_id = update.effective_user.id
+        if not await membership_enforced():
+            return await func(update, context, *args, **kwargs)
         if await is_user_in_group(user_id, context):
             return await func(update, context, *args, **kwargs)
-        else:
-            BOT_START_LINK = "t.me/jisou?start=a_8438438776" #https://t.me/sogoaibot?start=8438438776
-            if update.callback_query:
-                try:
-                    await update.callback_query.answer("⚠️ 请先加入官方群组。", show_alert=True)
-                except BadRequest:
-                    pass
-            else:
-                await update.message.reply_text(
-                    f"⚠️ **操作受限**\n\n"
-                    f"您需要启动机器人然后加入我们的官方群组才能使用此功能。\n\n"
-                    f"🚀 [启动机器人]({BOT_START_LINK})\n" 
-                    f"👉 [点击这里加入群组]({GROUP_INVITE_LINK})",
-                    parse_mode="Markdown",
-                    disable_web_page_preview=True
-                )
-            return None
+        await send_membership_prompt(update, context)
+        return None
     return wrapper
 
 # --- 分页键盘生成 ---
@@ -434,29 +488,29 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("请在与我的私聊中获取文件，以保护您的隐私。", reply_markup=keyboard, quote=True)
         return
 
-    if target_share_id:
-        if await is_user_in_group(user.id, context):
-            verification_message = await update.message.reply_text("✅ 验证通过！正在为您准备文件...")
-            context.user_data.pop('pending_share_id', None)
-            await show_shared_files_page(update, context, share_id=target_share_id, page=1)
-            await verification_message.delete()
-        else:
+    verification_enabled = await membership_enforced()
+    if (
+        update.effective_chat.type == ChatType.PRIVATE
+        and verification_enabled
+        and not await is_user_in_group(user.id, context)
+    ):
+        if target_share_id:
             context.user_data['pending_share_id'] = target_share_id
-            bot_username = context.bot_data.get('bot_username', '')
-            retry_url = f"https://t.me/{bot_username}?start={target_share_id}"
-            EXTERNAL_BOT_LINK = "t.me/jisou?start=a_849529159" #https://t.me/sogoaibot?start=8438438776
-            keyboard = InlineKeyboardMarkup([
-                [InlineKeyboardButton("🚀 启动机器人", url=EXTERNAL_BOT_LINK)],      
-                [InlineKeyboardButton("👉 点击这里加入群组", url=GROUP_INVITE_LINK)], 
-                [InlineKeyboardButton("✅ 我已加入，点此获取文件", url=retry_url)]    
-            ])
-            reply_text = (
-                "⚠️ **访问受限**\n\n"
-                "您需要先启动机器人然后成为我们官方群组的成员，才能获取此文件。\n\n"
-                "1. 先点击上方按钮启动然后点中间按钮加入群组。\n"
-                "2. 加入成功后，点击最下方的“我已加入”按钮获取文件。"
-            )
-            await update.message.reply_text(reply_text, reply_markup=keyboard, parse_mode="Markdown")
+        await send_membership_prompt(update, context, target_share_id)
+        return
+
+    if target_share_id:
+        if verification_enabled:
+            verification_message = await update.message.reply_text("✅ 验证通过！正在为您准备文件...")
+        else:
+            verification_message = None
+        context.user_data.pop('pending_share_id', None)
+        await show_shared_files_page(update, context, share_id=target_share_id, page=1)
+        if verification_message:
+            try:
+                await verification_message.delete()
+            except BadRequest:
+                pass
     else:
         context.user_data['state'] = 'default'
         keyboard = ReplyKeyboardMarkup([[KeyboardButton(text=UPLOAD_BUTTON_TEXT)]], resize_keyboard=True, one_time_keyboard=False)
@@ -569,10 +623,16 @@ async def show_ads_panel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     keyboard.append([InlineKeyboardButton(
         f"📣 全员广播（{user_count[0]} 人）", callback_data="ad:broadcast"
     )])
+    membership_enabled = await is_membership_required()
+    membership_status = "🟢 已开启" if membership_enabled else "⚪ 已关闭"
+    keyboard.append([InlineKeyboardButton(
+        f"👥 入群验证：{membership_status}", callback_data="ad:membership_toggle"
+    )])
     text = (
         "📣 <b>广告位管理</b>\n\n"
         "选择广告位进行编辑。🟢 表示已启用；没有广告文案时，即使启用也不会展示。\n\n"
-        "全员广播支持保留 Telegram 文字格式、图片、视频、文件及说明文字。"
+        "全员广播支持保留 Telegram 文字格式、图片、视频、文件及说明文字。\n\n"
+        f"👥 <b>入群验证：</b>{membership_status}"
     )
     markup = InlineKeyboardMarkup(keyboard)
     if update.callback_query:
@@ -793,6 +853,24 @@ async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
         context.user_data.pop("ad_edit", None)
         context.user_data.pop("broadcast_state", None)
         context.user_data.pop("broadcast_draft", None)
+        await show_ads_panel(update, context)
+    elif action == "membership_toggle":
+        currently_enabled = await is_membership_required()
+        if not currently_enabled and not membership_configured():
+            await query.message.reply_text(
+                "❌ 无法开启入群验证。请先在部署环境中设置 REQUIRED_GROUP_ID 和 GROUP_INVITE_LINK。"
+            )
+            return True
+        new_value = "false" if currently_enabled else "true"
+        await execute_db(
+            '''
+            UPDATE bot_settings
+            SET setting_value = %s, updated_by = %s, updated_at = NOW()
+            WHERE setting_key = %s
+            ''',
+            (new_value, query.from_user.id, MEMBERSHIP_SETTING_KEY),
+            commit=True,
+        )
         await show_ads_panel(update, context)
     elif action == "broadcast":
         context.user_data.pop("ad_edit", None)
