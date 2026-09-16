@@ -159,12 +159,16 @@ def setup_database():
                 slot VARCHAR(32) PRIMARY KEY,
                 enabled BOOLEAN NOT NULL DEFAULT FALSE,
                 ad_text TEXT NOT NULL DEFAULT '',
+                ad_text_html TEXT NOT NULL DEFAULT '',
                 button_text VARCHAR(64) NOT NULL DEFAULT '查看详情',
                 button_url TEXT NOT NULL DEFAULT '',
                 updated_by BIGINT,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
         ''')
+        cursor.execute("SELECT 1 FROM information_schema.columns WHERE table_name='ad_slots' AND column_name='ad_text_html'")
+        if cursor.fetchone() is None:
+            cursor.execute("ALTER TABLE ad_slots ADD COLUMN ad_text_html TEXT NOT NULL DEFAULT ''")
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS bot_users (
                 user_id BIGINT PRIMARY KEY,
@@ -252,23 +256,30 @@ def is_valid_ad_url(value: str) -> bool:
         return False
 
 
-async def get_ad(slot: str) -> Optional[Tuple[str, str, str]]:
+async def get_ad(slot: str) -> Optional[Tuple[str, str, str, bool]]:
     result = await execute_db(
-        "SELECT ad_text, button_text, button_url FROM ad_slots WHERE slot = %s AND enabled = TRUE",
+        '''
+        SELECT COALESCE(NULLIF(ad_text_html, ''), ad_text), button_text, button_url,
+               ad_text_html <> ''
+        FROM ad_slots
+        WHERE slot = %s AND enabled = TRUE
+          AND (BTRIM(ad_text_html) <> '' OR BTRIM(ad_text) <> '' OR BTRIM(button_url) <> '')
+        ''',
         (slot,),
         fetch_one=True,
     )
-    if not result or not result[0].strip():
-        return None
     return result
 
 
-def format_ad_html(ad: Optional[Tuple[str, str, str]]) -> str:
+def format_ad_html(ad: Optional[Tuple[str, str, str, bool]], include_link: bool = True) -> str:
     if not ad:
         return ""
-    ad_text, button_text, button_url = ad
-    block = f"\n\n📢 <b>广告</b>\n{html.escape(ad_text)}"
-    if button_url:
+    ad_text, button_text, button_url, text_is_html = ad
+    block = "\n\n📢 <b>广告</b>"
+    if ad_text:
+        rendered_text = ad_text if text_is_html else html.escape(ad_text)
+        block += f"\n{rendered_text}"
+    if button_url and include_link:
         label = html.escape(button_text or "查看详情")
         block += f'\n<a href="{html.escape(button_url, quote=True)}">🔗 {label}</a>'
     return block
@@ -455,7 +466,7 @@ async def show_shared_files_page(update: Update, context: ContextTypes.DEFAULT_T
             f"📑 第 {page} 页 / 共 {total_pages} 页（总计 {total_files} 个文件）"
         )
         if ad:
-            text += f"\n\n📢 <b>广告</b>\n{html.escape(ad[0])}"
+            text += format_ad_html(ad, include_link=False)
         
         new_panel = await context.bot.send_message(
             chat_id=update.effective_chat.id,
@@ -605,14 +616,18 @@ async def my_files_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 # --- 广告管理（仅 ADMIN_IDS 中的用户可用） ---
 async def show_ads_panel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     rows = await execute_db(
-        "SELECT slot, enabled, ad_text FROM ad_slots ORDER BY slot",
+        "SELECT slot, enabled, ad_text, ad_text_html, button_url FROM ad_slots ORDER BY slot",
         fetch_all=True,
     )
-    current = {slot: (enabled, ad_text) for slot, enabled, ad_text in rows}
+    current = {
+        slot: (enabled, ad_text, ad_text_html, button_url)
+        for slot, enabled, ad_text, ad_text_html, button_url in rows
+    }
     keyboard = []
     for slot, display_name in AD_SLOTS.items():
-        enabled, ad_text = current.get(slot, (False, ""))
-        status = "🟢" if enabled and ad_text.strip() else "⚪"
+        enabled, ad_text, ad_text_html, button_url = current.get(slot, (False, "", "", ""))
+        has_content = bool(ad_text.strip() or ad_text_html.strip() or button_url.strip())
+        status = "🟢" if enabled and has_content else "⚪"
         keyboard.append([InlineKeyboardButton(
             f"{status} {display_name}", callback_data=f"ad:slot:{slot}"
         )])
@@ -645,13 +660,18 @@ async def show_ad_slot_panel(update: Update, context: ContextTypes.DEFAULT_TYPE,
     if slot not in AD_SLOTS:
         return
     row = await execute_db(
-        "SELECT enabled, ad_text, button_text, button_url, updated_at FROM ad_slots WHERE slot = %s",
+        "SELECT enabled, ad_text, ad_text_html, button_text, button_url, updated_at FROM ad_slots WHERE slot = %s",
         (slot,),
         fetch_one=True,
     )
-    enabled, ad_text, button_text, button_url, updated_at = row
+    enabled, ad_text, ad_text_html, button_text, button_url, updated_at = row
     status = "🟢 已启用" if enabled else "⚪ 已停用"
-    preview = html.escape(ad_text) if ad_text else "<i>未设置</i>"
+    if ad_text_html:
+        preview = ad_text_html
+    elif ad_text:
+        preview = html.escape(ad_text)
+    else:
+        preview = "<i>未设置（只设置跳转链接也可以启用）</i>"
     url_preview = html.escape(button_url) if button_url else "<i>未设置</i>"
     text = (
         f"📍 <b>{AD_SLOTS[slot]}</b>\n"
@@ -929,6 +949,15 @@ async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
         context.user_data.pop("ad_edit", None)
         await show_ad_slot_panel(update, context, slot)
     elif action == "toggle":
+        ad_state = await execute_db(
+            "SELECT enabled, ad_text, ad_text_html, button_url FROM ad_slots WHERE slot = %s",
+            (slot,),
+            fetch_one=True,
+        )
+        enabled, ad_text, ad_text_html, button_url = ad_state
+        if not enabled and not (ad_text.strip() or ad_text_html.strip() or button_url.strip()):
+            await query.message.reply_text("⚠️ 请至少设置广告文字或按钮链接中的任意一项，再开启广告位。")
+            return True
         await execute_db(
             "UPDATE ad_slots SET enabled = NOT enabled, updated_by = %s, updated_at = NOW() WHERE slot = %s",
             (query.from_user.id, slot),
@@ -937,7 +966,7 @@ async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
         await show_ad_slot_panel(update, context, slot)
     elif action == "clear":
         await execute_db(
-            "UPDATE ad_slots SET enabled = FALSE, ad_text = '', button_text = '查看详情', button_url = '', updated_by = %s, updated_at = NOW() WHERE slot = %s",
+            "UPDATE ad_slots SET enabled = FALSE, ad_text = '', ad_text_html = '', button_text = '查看详情', button_url = '', updated_by = %s, updated_at = NOW() WHERE slot = %s",
             (query.from_user.id, slot),
             commit=True,
         )
@@ -947,7 +976,10 @@ async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
         field = action.removeprefix("edit_")
         context.user_data["ad_edit"] = {"slot": slot, "field": field}
         prompts = {
-            "text": f"请发送新的广告文案（最多 {MAX_AD_TEXT_LENGTH} 个字符）。",
+            "text": (
+                f"请发送新的广告文案（最多 {MAX_AD_TEXT_LENGTH} 个字符）。\n"
+                "支持 Telegram 粗体、斜体、下划线、删除线、隐藏内容、代码和超链接格式。"
+            ),
             "url": "请发送新的跳转链接（http、https 或 tg://），发送 none 可移除链接。",
             "button": "请发送新的按钮文字（最多 32 个字符）。",
         }
@@ -965,7 +997,22 @@ async def process_ad_admin_input(update: Update, context: ContextTypes.DEFAULT_T
         if not value or len(value) > MAX_AD_TEXT_LENGTH:
             await update.message.reply_text(f"文案必须为 1–{MAX_AD_TEXT_LENGTH} 个字符，请重新发送。")
             return True
-        column, value_to_save = "ad_text", value
+        # text_html 会保留管理员在 Telegram 中设置的链接、粗体、斜体等实体，
+        # 同时自动转义手工输入的 HTML 标签，避免格式注入。
+        html_value = update.message.text_html
+        await execute_db(
+            '''
+            UPDATE ad_slots
+            SET ad_text = %s, ad_text_html = %s, updated_by = %s, updated_at = NOW()
+            WHERE slot = %s
+            ''',
+            (value, html_value, update.effective_user.id, slot),
+            commit=True,
+        )
+        context.user_data.pop("ad_edit", None)
+        await update.message.reply_text("✅ 已保存，并保留原消息中的文字格式与超链接。")
+        await show_ad_slot_panel(update, context, slot)
+        return True
     elif field == "url":
         if value.lower() == "none":
             value = ""

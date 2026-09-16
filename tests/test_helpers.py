@@ -21,10 +21,21 @@ class AdvertisementTests(unittest.TestCase):
         self.assertFalse(bot.is_valid_ad_url("example.com"))
 
     def test_ad_html_escapes_admin_content(self):
-        rendered = bot.format_ad_html(("<b>not markup</b>", "点&开", "https://example.com?a=1&b=2"))
+        rendered = bot.format_ad_html(("<b>not markup</b>", "点&开", "https://example.com?a=1&b=2", False))
         self.assertIn("&lt;b&gt;not markup&lt;/b&gt;", rendered)
         self.assertIn("点&amp;开", rendered)
         self.assertIn("a=1&amp;b=2", rendered)
+
+    def test_ad_html_preserves_telegram_rich_text(self):
+        rendered = bot.format_ad_html(('<b>粗体</b> <a href="https://t.me/example">超链接</a>', "查看", "", True))
+        self.assertIn('<b>粗体</b>', rendered)
+        self.assertIn('<a href="https://t.me/example">超链接</a>', rendered)
+
+    def test_link_only_ad_is_rendered(self):
+        rendered = bot.format_ad_html(("", "立即查看", "https://example.com", True))
+        self.assertIn("广告", rendered)
+        self.assertIn("立即查看", rendered)
+        self.assertIn("https://example.com", rendered)
 
     def test_empty_ad_renders_nothing(self):
         self.assertEqual(bot.format_ad_html(None), "")
