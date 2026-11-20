@@ -5,6 +5,9 @@ import re
 import asyncio
 import functools
 import html
+import json
+import hashlib
+import unicodedata
 from urllib.parse import urlparse
 from typing import List, Optional, Tuple
 from dotenv import load_dotenv
@@ -43,6 +46,8 @@ ADMIN_IDS_RAW = os.getenv("ADMIN_IDS", "")
 logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("apscheduler.executors.default").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 # --- 常量 ---
@@ -56,6 +61,10 @@ AD_SLOTS = {
     "upload_done": "上传完成页",
 }
 MEMBERSHIP_SETTING_KEY = "membership_required"
+CONTENT_PROTECTION_SETTING_KEY = "protect_content"
+RESOURCE_TTL_SETTING_KEY = "resource_message_ttl"
+SEND_ALL_AT_ONCE_SETTING_KEY = "send_all_at_once"
+RESOURCE_TTL_OPTIONS = {0: "关闭", 1800: "30 分钟", 3600: "1 小时", 7200: "2 小时"}
 
 
 def parse_admin_ids(raw_value: str) -> set[int]:
@@ -166,6 +175,8 @@ def setup_database():
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
         ''')
+        cursor.execute("ALTER TABLE ad_slots ADD COLUMN IF NOT EXISTS buttons JSONB NOT NULL DEFAULT '[]'::jsonb")
+        cursor.execute("CREATE TABLE IF NOT EXISTS ad_popups (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
         cursor.execute("SELECT 1 FROM information_schema.columns WHERE table_name='ad_slots' AND column_name='ad_text_html'")
         if cursor.fetchone() is None:
             cursor.execute("ALTER TABLE ad_slots ADD COLUMN ad_text_html TEXT NOT NULL DEFAULT ''")
@@ -210,6 +221,21 @@ def setup_database():
             ''',
             (MEMBERSHIP_SETTING_KEY,),
         )
+        cursor.execute(
+            "INSERT INTO bot_settings (setting_key, setting_value) VALUES (%s, 'false') "
+            "ON CONFLICT (setting_key) DO NOTHING",
+            (CONTENT_PROTECTION_SETTING_KEY,),
+        )
+        cursor.execute(
+            "INSERT INTO bot_settings (setting_key, setting_value) VALUES (%s, '3600') "
+            "ON CONFLICT (setting_key) DO NOTHING",
+            (RESOURCE_TTL_SETTING_KEY,),
+        )
+        cursor.execute(
+            "INSERT INTO bot_settings (setting_key, setting_value) VALUES (%s, 'true') "
+            "ON CONFLICT (setting_key) DO NOTHING",
+            (SEND_ALL_AT_ONCE_SETTING_KEY,),
+        )
         cursor.execute('''
             INSERT INTO bot_users (user_id)
             SELECT DISTINCT uploader_id FROM files
@@ -221,10 +247,14 @@ def setup_database():
                 (slot,)
             )
         # 检查并添加字段
+        cursor.execute("ALTER TABLE ad_slots ADD COLUMN IF NOT EXISTS buttons JSONB NOT NULL DEFAULT '[]'::jsonb")
+        cursor.execute("CREATE TABLE IF NOT EXISTS ad_popups (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
         cursor.execute("SELECT 1 FROM information_schema.columns WHERE table_name='files' AND column_name='file_caption'")
         if cursor.fetchone() is None:
             cursor.execute("ALTER TABLE files ADD COLUMN file_caption TEXT DEFAULT '未命名文件'")
         
+        cursor.execute("ALTER TABLE ad_slots ADD COLUMN IF NOT EXISTS buttons JSONB NOT NULL DEFAULT '[]'::jsonb")
+        cursor.execute("CREATE TABLE IF NOT EXISTS ad_popups (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
         cursor.execute("SELECT 1 FROM information_schema.columns WHERE table_name='files' AND column_name='file_type'")
         if cursor.fetchone() is None:
             cursor.execute("ALTER TABLE files ADD COLUMN file_type VARCHAR(50) DEFAULT '文件'")
@@ -233,6 +263,20 @@ def setup_database():
         if cursor.fetchone() is None:
             cursor.execute("CREATE INDEX idx_uploader_id ON files(uploader_id)")
             
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS resource_keywords (
+                keyword TEXT PRIMARY KEY,
+                share_id TEXT NOT NULL REFERENCES files(share_id) ON DELETE CASCADE
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_keyword_share ON resource_keywords(share_id)")
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS pending_link_deletions (
+                chat_id BIGINT NOT NULL, message_id BIGINT NOT NULL,
+                delete_at TIMESTAMPTZ NOT NULL DEFAULT NOW() + INTERVAL '5 minutes',
+                PRIMARY KEY (chat_id, message_id)
+            )
+        """)
         conn.commit()
         cursor.close()
         logger.info("数据库表结构检查完毕。")
@@ -256,14 +300,151 @@ def is_valid_ad_url(value: str) -> bool:
         return False
 
 
+def parse_ad_buttons(value):
+    if value.lower() == "none":
+        return []
+    rows = []
+    for line_number, line in enumerate(value.splitlines(), 1):
+        if not line.strip():
+            continue
+        row = []
+        for item in line.split("&&"):
+            parts = item.strip().split(" - ", 1)
+            if len(parts) != 2:
+                raise ValueError(f"第 {line_number} 行格式错误，请使用：按钮文字 - 链接")
+            label, target = (part.strip() for part in parts)
+            style = None
+            colors = {"红色": "danger", "绿色": "success", "蓝色": "primary", "默认": None}
+            if label.startswith("[") and "]" in label:
+                color, remaining = label[1:].split("]", 1)
+                if color in colors:
+                    style = colors[color]
+                    label = remaining.strip()
+                elif color.endswith("色"):
+                    raise ValueError("按钮颜色只支持 [红色]、[绿色]、[蓝色] 或 [默认]。")
+            if not label or len(label) > 32:
+                raise ValueError("按钮文字必须为 1–32 个字符。")
+            if target.startswith("popup:"):
+                body = target[6:].strip()
+                if not body or len(body.encode('utf-16-le')) // 2 > 200:
+                    raise ValueError("弹窗文字必须为 1–200 个字符（表情可能占两个字符）。")
+                row.append({"text": label, "popup": body})
+            else:
+                if target.startswith(("t.me/", "telegram.me/")):
+                    target = "https://" + target
+                if len(target) > 500 or not is_valid_ad_url(target):
+                    raise ValueError("按钮链接无效，请使用 https://、http://、tg:// 或 t.me/ 链接。")
+                row.append({"text": label, "url": target})
+            if style:
+                row[-1]["style"] = style
+        if len(row) > 8:
+            raise ValueError("每行最多设置 8 个按钮。")
+        rows.append(row)
+    if not rows or sum(map(len, rows)) > 40 or len(rows) > 20:
+        raise ValueError("请设置 1–40 个按钮，最多 20 行；发送 none 清空按钮。")
+    return rows
+
+
+def ad_button_rows(ad):
+    if not ad:
+        return []
+    rows = ad[4] if len(ad) > 4 else []
+    if rows:
+        return [[InlineKeyboardButton(
+            button["text"],
+            style=button.get("style"),
+            **({"url": button["url"]} if "url" in button else {
+                "callback_data": "adpopup:" + hashlib.sha256(button["popup"].encode()).hexdigest()[:32]
+            })
+        ) for button in row] for row in rows]
+    if ad[2]:
+        return [[InlineKeyboardButton(ad[1] or "查看详情", url=ad[2])]]
+    return []
+
+
+BUTTON_COLORS = {"danger": "🔴 红色", "success": "🟢 绿色", "primary": "🔵 蓝色", "default": "⚪ 默认"}
+
+
+async def show_button_colors(update, context, slot, notice=""):
+    original, label, url = await execute_db(
+        "SELECT buttons, button_text, button_url FROM ad_slots WHERE slot = %s", (slot,), fetch_one=True)
+    rows = original or ([[{"text": label or "查看详情", "url": url}]] if url else [])
+    token = secrets.token_hex(4)
+    context.user_data["ad_colors"] = dict(token=token, slot=slot, original=original, label=label, url=url, rows=rows)
+    keyboard = []
+    if rows:
+        keyboard.append([InlineKeyboardButton("🎨 全部按钮统一颜色", callback_data=f"ad:color_pick:{slot}:{token}:all")])
+        for i, row in enumerate(rows):
+            for j, button in enumerate(row):
+                color = BUTTON_COLORS.get(button.get("style"), BUTTON_COLORS["default"])
+                keyboard.append([InlineKeyboardButton(
+                    f"第{i + 1}行·{j + 1} {button['text']}（{color}）",
+                    callback_data=f"ad:color_pick:{slot}:{token}:{i},{j}", style=button.get("style"))])
+    keyboard.append([InlineKeyboardButton("‹ 返回广告位", callback_data=f"ad:slot:{slot}")])
+    text = notice + ("🎨 点选要修改的按钮，再选择颜色。" if rows else "还没有按钮，请先设置按钮文字和链接。")
+    await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def handle_button_colors(update, context, slot, action, parts):
+    query = update.callback_query
+    if update.effective_chat.type != ChatType.PRIVATE:
+        return
+    context.user_data.pop("ad_edit", None)
+    if action == "colors":
+        await show_button_colors(update, context, slot)
+        return
+    state = context.user_data.get("ad_colors")
+    if len(parts) < 5 or not state or state["slot"] != slot or state["token"] != parts[3]:
+        await show_button_colors(update, context, slot, "设置页面已更新，请重新选择。\n\n")
+        return
+    target = parts[4]
+    rows = json.loads(json.dumps(state["rows"]))
+    if target == "all":
+        selected = [button for row in rows for button in row]
+        title = "全部按钮"
+    else:
+        try:
+            i, j = map(int, target.split(","))
+            if i < 0 or j < 0:
+                return
+            selected = [rows[i][j]]
+            title = selected[0]["text"]
+        except (ValueError, IndexError):
+            return
+    if action == "color_pick":
+        keyboard = [[InlineKeyboardButton(name,
+            callback_data=f"ad:color_save:{slot}:{state['token']}:{target}:{color}",
+            style=None if color == "default" else color)
+            for color, name in list(BUTTON_COLORS.items())[n:n + 2]] for n in (0, 2)]
+        keyboard.append([InlineKeyboardButton("‹ 返回按钮列表", callback_data=f"ad:colors:{slot}")])
+        await query.edit_message_text(f"为「{title}」选择颜色，点击后自动保存：", reply_markup=InlineKeyboardMarkup(keyboard))
+        return
+    if len(parts) != 6 or parts[5] not in BUTTON_COLORS:
+        return
+    color = parts[5]
+    for button in selected:
+        if color == "default":
+            button.pop("style", None)
+        else:
+            button["style"] = color
+    saved = await execute_db(
+        "UPDATE ad_slots SET buttons = %s::jsonb, updated_by = %s, updated_at = NOW() "
+        "WHERE slot = %s AND buttons = %s::jsonb "
+        "AND button_text IS NOT DISTINCT FROM %s AND button_url IS NOT DISTINCT FROM %s RETURNING slot",
+        (json.dumps(rows, ensure_ascii=False), query.from_user.id, slot,
+         json.dumps(state["original"], ensure_ascii=False), state["label"], state["url"]), fetch_one=True, commit=True)
+    notice = "✅ 颜色已保存。\n\n" if saved else "按钮内容刚刚发生变化，请重新选择。\n\n"
+    await show_button_colors(update, context, slot, notice)
+
+
 async def get_ad(slot: str) -> Optional[Tuple[str, str, str, bool]]:
     result = await execute_db(
         '''
         SELECT COALESCE(NULLIF(ad_text_html, ''), ad_text), button_text, button_url,
-               ad_text_html <> ''
+               ad_text_html <> '', buttons
         FROM ad_slots
         WHERE slot = %s AND enabled = TRUE
-          AND (BTRIM(ad_text_html) <> '' OR BTRIM(ad_text) <> '' OR BTRIM(button_url) <> '')
+          AND (BTRIM(ad_text_html) <> '' OR BTRIM(ad_text) <> '' OR BTRIM(button_url) <> '' OR buttons <> '[]'::jsonb)
         ''',
         (slot,),
         fetch_one=True,
@@ -274,7 +455,7 @@ async def get_ad(slot: str) -> Optional[Tuple[str, str, str, bool]]:
 def format_ad_html(ad: Optional[Tuple[str, str, str, bool]], include_link: bool = True) -> str:
     if not ad:
         return ""
-    ad_text, button_text, button_url, text_is_html = ad
+    ad_text, button_text, button_url, text_is_html = ad[:4]
     block = "\n\n📢 <b>广告</b>"
     if ad_text:
         rendered_text = ad_text if text_is_html else html.escape(ad_text)
@@ -283,6 +464,13 @@ def format_ad_html(ad: Optional[Tuple[str, str, str, bool]], include_link: bool 
         label = html.escape(button_text or "查看详情")
         block += f'\n<a href="{html.escape(button_url, quote=True)}">🔗 {label}</a>'
     return block
+
+
+async def ignore_channel_sync(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """频道自动同步到讨论群的帖子不参与机器人交互。"""
+    message = update.effective_message
+    if message and message.is_automatic_forward:
+        raise ApplicationHandlerStop
 
 
 async def track_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -307,6 +495,49 @@ async def track_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         (user.id, user.username, user.full_name),
         commit=True,
     )
+
+
+async def get_resource_ttl() -> int:
+    row = await execute_db(
+        "SELECT setting_value FROM bot_settings WHERE setting_key = %s",
+        (RESOURCE_TTL_SETTING_KEY,), fetch_one=True,
+    )
+    value = str(row[0]) if row else "3600"
+    return int(value) if value in {str(v) for v in RESOURCE_TTL_OPTIONS} else 3600
+
+
+async def is_send_all_at_once() -> bool:
+    row = await execute_db(
+        "SELECT setting_value FROM bot_settings WHERE setting_key = %s",
+        (SEND_ALL_AT_ONCE_SETTING_KEY,), fetch_one=True,
+    )
+    return bool(row and str(row[0]).lower() == "true")
+
+
+async def schedule_resource_deletion(bot, chat_id, message_ids, seconds):
+    if not seconds or not message_ids:
+        return
+    try:
+        await execute_db(
+            "INSERT INTO pending_link_deletions (chat_id, message_id, delete_at) "
+            "SELECT %s, id, NOW() + %s * INTERVAL '1 second' FROM unnest(%s::bigint[]) AS id "
+            "ON CONFLICT (chat_id, message_id) DO NOTHING",
+            (chat_id, seconds, message_ids), commit=True,
+        )
+    except Exception:
+        # 保存任务失败时立即收回，避免留下不会自动删除的资源。
+        await bot.delete_messages(chat_id=chat_id, message_ids=message_ids)
+        raise
+
+
+async def is_content_protected() -> bool:
+    """每次发送时读取开关，使管理员修改立即生效。"""
+    row = await execute_db(
+        "SELECT setting_value FROM bot_settings WHERE setting_key = %s",
+        (CONTENT_PROTECTION_SETTING_KEY,),
+        fetch_one=True,
+    )
+    return bool(row and row[0].lower() == "true")
 
 
 async def is_membership_required() -> bool:
@@ -367,14 +598,18 @@ async def send_membership_prompt(
         reply_markup=keyboard,
         parse_mode="HTML",
         disable_web_page_preview=True,
+        protect_content=await is_content_protected(),
     )
 
 # --- 群组验证装饰器 ---
 def require_group_membership(func):
     @functools.wraps(func)
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE, *args, **kwargs):
+        # 私聊功能才需要入群验证，群消息不能触发关注提示。
+        if not update.effective_chat or update.effective_chat.type != ChatType.PRIVATE:
+            return await func(update, context, *args, **kwargs)
         if not update.effective_user:
-            return 
+            return
         user_id = update.effective_user.id
         if not await membership_enforced():
             return await func(update, context, *args, **kwargs)
@@ -433,7 +668,7 @@ async def show_shared_files_page(update: Update, context: ContextTypes.DEFAULT_T
         )
 
         if not result:
-            await update.effective_message.reply_text("❌ 抱歉，这个分享链接无效或文件已被移除。")
+            await update.effective_message.reply_text("❌ 抱歉，这个分享链接无效或文件已被移除。", protect_content=await is_content_protected())
             return
 
         message_ids_str, file_caption = result
@@ -441,30 +676,52 @@ async def show_shared_files_page(update: Update, context: ContextTypes.DEFAULT_T
         total_files = len(all_ids)
 
         if total_files == 0:
-            await update.effective_message.reply_text(f"ℹ️ “{file_caption}”中没有文件。")
+            await update.effective_message.reply_text("ℹ️ 这个分享里暂时没有文件。", protect_content=await is_content_protected())
             return
 
         total_pages = (total_files + FILES_PER_PAGE - 1) // FILES_PER_PAGE
-        page = max(1, min(page, total_pages))
-        offset = (page - 1) * FILES_PER_PAGE
-        ids_to_send = all_ids[offset : offset + FILES_PER_PAGE]
-        
-        # 发送文件
-        sent_messages = await context.bot.copy_messages(chat_id=update.effective_chat.id, from_chat_id=PRIVATE_CHANNEL_ID, message_ids=ids_to_send)
+        send_all = await is_send_all_at_once()
+        if send_all:
+            ids_to_send = all_ids
+        else:
+            page = max(1, min(page, total_pages))
+            offset = (page - 1) * FILES_PER_PAGE
+            ids_to_send = all_ids[offset : offset + FILES_PER_PAGE]
+
+        resource_ttl = await get_resource_ttl()
+        protected = await is_content_protected()
+        # Telegram 单次最多转发 100 条，文件更多时自动分批
+        sent_messages = []
+        for start in range(0, len(ids_to_send), 100):
+            batch = ids_to_send[start:start + 100]
+            sent_messages.extend(await context.bot.copy_messages(
+                chat_id=update.effective_chat.id,
+                from_chat_id=PRIVATE_CHANNEL_ID,
+                message_ids=batch,
+                protect_content=protected,
+            ))
+            if start + 100 < len(ids_to_send):
+                await asyncio.sleep(1)
+
         context.user_data['last_page_file_ids'] = [msg.message_id for msg in sent_messages]
+        await schedule_resource_deletion(context.bot, update.effective_chat.id,
+                                         context.user_data['last_page_file_ids'], resource_ttl)
 
         # 稍微延迟
         await asyncio.sleep(0.5)
 
-        keyboard = create_pagination_keyboard(page, total_pages, "spage", share_id)
+        keyboard = [] if send_all else create_pagination_keyboard(page, total_pages, "spage", share_id)
         ad = await get_ad("file_view")
-        if ad and ad[2]:
-            keyboard.append([InlineKeyboardButton(ad[1] or "查看详情", url=ad[2])])
-        reply_markup = InlineKeyboardMarkup(keyboard)
-        text = (
-            f"▶️ <b>正在查看：</b>{html.escape(file_caption)}\n"
-            f"📑 第 {page} 页 / 共 {total_pages} 页（总计 {total_files} 个文件）"
-        )
+        keyboard.extend(ad_button_rows(ad))
+        reply_markup = InlineKeyboardMarkup(keyboard) if keyboard else None
+        if send_all:
+            text = f"📂 共 {total_files} 个文件，已全部发送"
+        elif total_pages > 1:
+            text = f"📂 共 {total_files} 个文件 · 第 {page} / {total_pages} 页"
+        else:
+            text = f"📂 共 {total_files} 个文件"
+        if resource_ttl:
+            text += f"\n⏳ {RESOURCE_TTL_OPTIONS[resource_ttl]}后自动清理本次发送的消息"
         if ad:
             text += format_ad_html(ad, include_link=False)
         
@@ -474,12 +731,14 @@ async def show_shared_files_page(update: Update, context: ContextTypes.DEFAULT_T
             reply_markup=reply_markup,
             parse_mode="HTML",
             disable_web_page_preview=True
-        )
+        , protect_content=await is_content_protected())
         context.user_data['last_control_panel_id'] = new_panel.message_id
+        await schedule_resource_deletion(context.bot, new_panel.chat_id,
+                                         [new_panel.message_id], resource_ttl)
 
     except Exception as e:
         logger.error(f"显示文件页错误 share_id={share_id}: {e}")
-        await update.effective_message.reply_text("❌ 处理文件时出错，请稍后再试。")
+        await update.effective_message.reply_text("❌ 处理文件时出错，请稍后再试。", protect_content=await is_content_protected())
 
 # --- /start 命令 ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -496,7 +755,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         bot_username = context.bot_data.get('bot_username', '')
         private_start_url = f"https://t.me/{bot_username}?start={target_share_id}"
         keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔒 点击私聊获取文件", url=private_start_url)]])
-        await update.message.reply_text("请在与我的私聊中获取文件，以保护您的隐私。", reply_markup=keyboard, quote=True)
+        await update.message.reply_text("请在与我的私聊中获取文件，以保护您的隐私。", reply_markup=keyboard, do_quote=True, protect_content=await is_content_protected())
         return
 
     verification_enabled = await membership_enforced()
@@ -512,7 +771,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if target_share_id:
         if verification_enabled:
-            verification_message = await update.message.reply_text("✅ 验证通过！正在为您准备文件...")
+            verification_message = await update.message.reply_text("✅ 验证通过！正在为您准备文件...", protect_content=await is_content_protected())
         else:
             verification_message = None
         context.user_data.pop('pending_share_id', None)
@@ -528,11 +787,20 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         ad = await get_ad("home")
         welcome_text = "👋 <b>欢迎使用文件分享机器人！</b>\n\n点击下方按钮上传文件或相册。\n使用 /help 查看更多指令。"
         await update.message.reply_text(
-            welcome_text + format_ad_html(ad),
+            welcome_text,
             reply_markup=keyboard,
             parse_mode="HTML",
             disable_web_page_preview=True,
+            protect_content=await is_content_protected(),
         )
+        if ad:
+            rows = ad_button_rows(ad)
+            await update.message.reply_text(
+                format_ad_html(ad, include_link=False).strip(), parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(rows) if rows else None,
+                disable_web_page_preview=True, protect_content=await is_content_protected(),
+            )
+
 
 # --- /help 命令 ---
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -546,6 +814,10 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "<b>用法二：获取文件</b>\n"
         "▪️ 点击朋友分享给你的链接，文件将会分页显示。\n"
         "▪️ 如果机器人提示，请先按要求加入群组。\n\n"
+        "<b>用法三：群内关键词取资源</b>\n"
+        "▪️ 上传完成后点击“设置关键词”，或在 /myfiles 中修改。\n"
+        "▪️ 将机器人加入群并设为管理员，群友发送完整关键词即可获取链接。\n"
+        "▪️ 群内链接消息 5 分钟后自动删除，原文件和分享链接仍有效。\n\n"
         "<b>文件管理 (仅限私聊)</b>\n"
         "▪️ 使用 /myfiles 命令来查看和管理您上传过的文件。\n\n"
         "⚠️ <b>使用条件:</b>\n"
@@ -553,7 +825,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
     if is_admin(update.effective_user.id):
         help_text += "\n\n<b>管理员</b>\n▪️ 使用 /ads 管理广告位和全员广播。\n▪️ 使用 /adcancel 取消正在进行的编辑或广播。"
-    await update.message.reply_text(help_text, parse_mode="HTML")
+    await update.message.reply_text(help_text, parse_mode="HTML", protect_content=await is_content_protected())
 
 # --- /myfiles 分页 ---
 async def show_my_files_page(update: Update, context: ContextTypes.DEFAULT_TYPE, page: int = 1):
@@ -564,9 +836,9 @@ async def show_my_files_page(update: Update, context: ContextTypes.DEFAULT_TYPE,
         total_files = count_res[0]
 
         if total_files == 0:
-            text = "您还没有上传过任何文件。使用 '上传文件' 按钮来分享您的第一个文件吧！"
+            text = "📁 你还没有上传过文件。\n点击下方「📤 上传文件」就能分享第一个文件。"
             if update.callback_query: await update.callback_query.edit_message_text(text, reply_markup=None)
-            else: await update.message.reply_text(text)
+            else: await update.message.reply_text(text, protect_content=await is_content_protected())
             return
         
         total_pages = (total_files + FILES_PER_PAGE - 1) // FILES_PER_PAGE
@@ -575,32 +847,42 @@ async def show_my_files_page(update: Update, context: ContextTypes.DEFAULT_TYPE,
         
         # ★ 改为异步 DB 查询
         files_on_page = await execute_db(
-            "SELECT share_id, file_caption FROM files WHERE uploader_id = %s ORDER BY timestamp DESC LIMIT %s OFFSET %s",
+            "SELECT share_id, file_caption, message_id FROM files WHERE uploader_id = %s ORDER BY timestamp DESC LIMIT %s OFFSET %s",
             (user_id, FILES_PER_PAGE, offset),
             fetch_all=True
         )
 
         file_keyboard = []
-        for sid, cap in files_on_page:
-             # 防止 caption 太长破坏布局
-            short_cap = cap[:20] + "..." if len(cap) > 20 else cap
+        for sid, cap, mids in files_on_page:
+            file_count = len([i for i in (mids or "").split(',') if i.strip()])
+            # 自动生成的“批量上传”标题没有辨识度，直接显示文件数量
+            if cap.startswith("批量上传"):
+                label = f"📄 分享 · {file_count} 个文件"
+            else:
+                # 防止 caption 太长破坏布局
+                short_cap = cap[:20] + "..." if len(cap) > 20 else cap
+                label = f"📄 {short_cap}"
             file_keyboard.append([
-                InlineKeyboardButton(f"📄 {short_cap}", callback_data=f"info:{sid}"), 
+                InlineKeyboardButton(label, callback_data=f"info:{sid}"), 
+                InlineKeyboardButton("🔑 关键词", callback_data=f"keyword:{sid}"),
                 InlineKeyboardButton("🗑️ 删除", callback_data=f"delete:{sid}:{page}")
             ])
             
         pagination_keyboard = create_pagination_keyboard(page, total_pages, "page")
         full_keyboard = file_keyboard + pagination_keyboard
         reply_markup = InlineKeyboardMarkup(full_keyboard)
-        text = f"这是您上传的文件列表 (第 {page} 页 / 共 {total_pages} 页):"
+        if total_pages > 1:
+            text = f"📁 <b>我的文件</b>\n第 {page} / {total_pages} 页 · 共 {total_files} 个分享"
+        else:
+            text = f"📁 <b>我的文件</b>\n共 {total_files} 个分享"
 
         if update.callback_query:
             # 忽略未修改错误
-            try: await update.callback_query.edit_message_text(text=text, reply_markup=reply_markup)
+            try: await update.callback_query.edit_message_text(text=text, reply_markup=reply_markup, parse_mode="HTML")
             except BadRequest as e:
                 if "Message is not modified" not in str(e): raise e
         else:
-            await update.message.reply_text(text=text, reply_markup=reply_markup)
+            await update.message.reply_text(text=text, reply_markup=reply_markup, parse_mode="HTML", protect_content=await is_content_protected())
 
     except Exception as e:
         logger.error(f"显示我的文件列表失败: {e}")
@@ -608,7 +890,7 @@ async def show_my_files_page(update: Update, context: ContextTypes.DEFAULT_TYPE,
 @require_group_membership
 async def my_files_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat.type != ChatType.PRIVATE:
-        await update.message.reply_text("请在与我的私聊中使用此命令来管理您的文件。", quote=True)
+        await update.message.reply_text("请在与我的私聊中使用此命令来管理您的文件。", do_quote=True, protect_content=await is_content_protected())
         return
     await show_my_files_page(update, context, page=1)
 
@@ -616,7 +898,7 @@ async def my_files_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 # --- 广告管理（仅 ADMIN_IDS 中的用户可用） ---
 async def show_ads_panel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     rows = await execute_db(
-        "SELECT slot, enabled, ad_text, ad_text_html, button_url FROM ad_slots ORDER BY slot",
+        "SELECT slot, enabled, ad_text, ad_text_html, CASE WHEN buttons <> '[]'::jsonb THEN 'buttons' ELSE button_url END FROM ad_slots ORDER BY slot",
         fetch_all=True,
     )
     current = {
@@ -643,28 +925,54 @@ async def show_ads_panel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     keyboard.append([InlineKeyboardButton(
         f"👥 入群验证：{membership_status}", callback_data="ad:membership_toggle"
     )])
+    protected = await is_content_protected()
+    protection_status = "🟢 已开启" if protected else "⚪ 已关闭"
+    keyboard.append([InlineKeyboardButton(
+        f"🔒 禁止转发：{protection_status}", callback_data="ad:protection_toggle"
+    )])
+    resource_ttl = await get_resource_ttl()
+    keyboard.append([
+        InlineKeyboardButton(
+            ("✅ " if seconds == resource_ttl else "") + label,
+            callback_data=f"ad:resource_ttl:{seconds}",
+        ) for seconds, label in RESOURCE_TTL_OPTIONS.items()
+    ])
+    send_all = await is_send_all_at_once()
+    send_all_status = "🟢 已开启" if send_all else "⚪ 已关闭"
+    keyboard.append([InlineKeyboardButton(
+        f"📤 一次发全部文件：{send_all_status}", callback_data="ad:send_all_toggle"
+    )])
     text = (
         "📣 <b>广告位管理</b>\n\n"
         "选择广告位进行编辑。🟢 表示已启用；没有广告文案时，即使启用也不会展示。\n\n"
         "全员广播支持保留 Telegram 文字格式、图片、视频、文件及说明文字。\n\n"
-        f"👥 <b>入群验证：</b>{membership_status}"
+        f"👥 <b>入群验证：</b>{membership_status}\n"
+        f"🔒 <b>禁止转发：</b>{protection_status}\n"
+        "开启后，新发送的文字、文件和群资源回复将禁止转发及保存内容。\n"
+        "仅影响之后新发的消息，历史消息保持原状态。\n\n"
+        f"⏳ <b>领取资源消息自销毁：</b>{RESOURCE_TTL_OPTIONS[resource_ttl]}\n"
+        "点击下方时间切换。用户打开资源链接后，收到的文件和分页提示按此时间删除。\n"
+        "每页从发送时计时；切换只影响新消息，原文件不删除。群内链接仍为 5 分钟。\n\n"
+        f"📤 <b>一次发全部文件：</b>{send_all_status}\n"
+        "开启后，用户点一次资源链接就直接收到全部文件，不用再点下一页；"
+        "文件超过 100 个时自动分批发送。关闭后恢复每页 10 个文件的分页浏览。"
     )
     markup = InlineKeyboardMarkup(keyboard)
     if update.callback_query:
         await update.callback_query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
     else:
-        await update.effective_message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+        await update.effective_message.reply_text(text, parse_mode="HTML", reply_markup=markup, protect_content=await is_content_protected())
 
 
 async def show_ad_slot_panel(update: Update, context: ContextTypes.DEFAULT_TYPE, slot: str) -> None:
     if slot not in AD_SLOTS:
         return
     row = await execute_db(
-        "SELECT enabled, ad_text, ad_text_html, button_text, button_url, updated_at FROM ad_slots WHERE slot = %s",
+        "SELECT enabled, ad_text, ad_text_html, button_text, button_url, updated_at, buttons FROM ad_slots WHERE slot = %s",
         (slot,),
         fetch_one=True,
     )
-    enabled, ad_text, ad_text_html, button_text, button_url, updated_at = row
+    enabled, ad_text, ad_text_html, button_text, button_url, updated_at, buttons = row
     status = "🟢 已启用" if enabled else "⚪ 已停用"
     if ad_text_html:
         preview = ad_text_html
@@ -679,6 +987,7 @@ async def show_ad_slot_panel(update: Update, context: ContextTypes.DEFAULT_TYPE,
         f"<b>广告文案</b>\n{preview}\n\n"
         f"<b>按钮文字</b>：{html.escape(button_text or '查看详情')}\n"
         f"<b>跳转链接</b>：{url_preview}\n\n"
+        f"<b>多按钮布局</b>：{len(buttons)} 行，共 {sum(map(len, buttons))} 个按钮（设置后优先显示）\n\n"
         f"最后更新：{updated_at:%Y-%m-%d %H:%M:%S %Z}"
     )
     keyboard = InlineKeyboardMarkup([
@@ -687,22 +996,24 @@ async def show_ad_slot_panel(update: Update, context: ContextTypes.DEFAULT_TYPE,
             InlineKeyboardButton("✏️ 修改文案", callback_data=f"ad:edit_text:{slot}"),
             InlineKeyboardButton("🔗 修改链接", callback_data=f"ad:edit_url:{slot}"),
         ],
-        [InlineKeyboardButton("🔘 修改按钮文字", callback_data=f"ad:edit_button:{slot}")],
+        [InlineKeyboardButton("🔘 设置多行按钮 / 弹窗", callback_data=f"ad:edit_buttons:{slot}")],
+        [InlineKeyboardButton("🎨 点选按钮颜色", callback_data=f"ad:colors:{slot}")],
+        [InlineKeyboardButton("🔘 修改旧版单按钮文字", callback_data=f"ad:edit_button:{slot}")],
         [InlineKeyboardButton("🧹 清空广告位", callback_data=f"ad:clear:{slot}")],
         [InlineKeyboardButton("‹ 返回广告位列表", callback_data="ad:list")],
     ])
     if update.callback_query:
         await update.callback_query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard, disable_web_page_preview=True)
     else:
-        await update.effective_message.reply_text(text, parse_mode="HTML", reply_markup=keyboard, disable_web_page_preview=True)
+        await update.effective_message.reply_text(text, parse_mode="HTML", reply_markup=keyboard, disable_web_page_preview=True, protect_content=await is_content_protected())
 
 
 async def ads_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update.effective_user.id if update.effective_user else None):
-        await update.effective_message.reply_text("🚫 你没有广告管理权限。\n\n使用 /id 可查看自己的 Telegram 用户 ID。")
+        await update.effective_message.reply_text("🚫 你没有广告管理权限。\n\n使用 /id 可查看自己的 Telegram 用户 ID。", protect_content=await is_content_protected())
         return
     if update.effective_chat.type != ChatType.PRIVATE:
-        await update.effective_message.reply_text("请在机器人私聊中管理广告。", quote=True)
+        await update.effective_message.reply_text("请在机器人私聊中管理广告。", do_quote=True, protect_content=await is_content_protected())
         return
     context.user_data.pop("ad_edit", None)
     await show_ads_panel(update, context)
@@ -710,7 +1021,7 @@ async def ads_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def id_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user:
-        await update.effective_message.reply_text(f"你的 Telegram 用户 ID：`{update.effective_user.id}`", parse_mode="Markdown")
+        await update.effective_message.reply_text(f"你的 Telegram 用户 ID：`{update.effective_user.id}`", parse_mode="Markdown", protect_content=await is_content_protected())
 
 
 async def capture_broadcast_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -729,17 +1040,18 @@ async def capture_broadcast_message(update: Update, context: ContextTypes.DEFAUL
         "message_id": message.message_id,
     }
     context.user_data["broadcast_state"] = "awaiting_confirmation"
-    await message.reply_text("👁 <b>广播预览：</b>", parse_mode="HTML")
+    await message.reply_text("👁 <b>广播预览：</b>", parse_mode="HTML", protect_content=await is_content_protected())
     try:
         await context.bot.copy_message(
             chat_id=message.chat_id,
             from_chat_id=message.chat_id,
             message_id=message.message_id,
+            protect_content=await is_content_protected(),
         )
     except BadRequest as e:
         context.user_data.pop("broadcast_draft", None)
         context.user_data["broadcast_state"] = "awaiting_message"
-        await message.reply_text(f"❌ 这类消息暂不支持广播：{html.escape(str(e))}", parse_mode="HTML")
+        await message.reply_text(f"❌ 这类消息暂不支持广播：{html.escape(str(e))}", parse_mode="HTML", protect_content=await is_content_protected())
         raise ApplicationHandlerStop
 
     target_count = await execute_db(
@@ -754,6 +1066,7 @@ async def capture_broadcast_message(update: Update, context: ContextTypes.DEFAUL
         f"确认向 <b>{target_count[0]}</b> 位用户发送以上消息吗？\n\n发送后无法撤回。",
         parse_mode="HTML",
         reply_markup=keyboard,
+        protect_content=await is_content_protected(),
     )
     raise ApplicationHandlerStop
 
@@ -780,6 +1093,7 @@ async def run_broadcast(
                 chat_id=user_id,
                 from_chat_id=source_chat_id,
                 message_id=source_message_id,
+                protect_content=await is_content_protected(),
             )
             success += 1
         except RetryAfter as e:
@@ -790,6 +1104,7 @@ async def run_broadcast(
                     chat_id=user_id,
                     from_chat_id=source_chat_id,
                     message_id=source_message_id,
+                    protect_content=await is_content_protected(),
                 )
                 success += 1
             except (Forbidden, BadRequest):
@@ -874,12 +1189,52 @@ async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
         context.user_data.pop("broadcast_state", None)
         context.user_data.pop("broadcast_draft", None)
         await show_ads_panel(update, context)
+    elif action == "resource_ttl":
+        if update.effective_chat.type != ChatType.PRIVATE:
+            return True
+        if slot not in {str(value) for value in RESOURCE_TTL_OPTIONS}:
+            return True
+        await execute_db(
+            "INSERT INTO bot_settings (setting_key, setting_value, updated_by) "
+            "VALUES (%s, %s, %s) ON CONFLICT (setting_key) DO UPDATE SET "
+            "setting_value = EXCLUDED.setting_value, updated_by = EXCLUDED.updated_by, updated_at = NOW()",
+            (RESOURCE_TTL_SETTING_KEY, slot, query.from_user.id), commit=True,
+        )
+        await show_ads_panel(update, context)
+    elif action == "protection_toggle":
+        if update.effective_chat.type != ChatType.PRIVATE:
+            await query.message.reply_text("请在机器人私聊中修改禁止转发设置。", protect_content=await is_content_protected())
+            return True
+        await execute_db(
+            "INSERT INTO bot_settings (setting_key, setting_value, updated_by) "
+            "VALUES (%s, 'true', %s) ON CONFLICT (setting_key) DO UPDATE SET "
+            "setting_value = CASE WHEN bot_settings.setting_value = 'true' "
+            "THEN 'false' ELSE 'true' END, "
+            "updated_by = EXCLUDED.updated_by, updated_at = NOW()",
+            (CONTENT_PROTECTION_SETTING_KEY, query.from_user.id),
+            commit=True,
+        )
+        await show_ads_panel(update, context)
+    elif action == "send_all_toggle":
+        if update.effective_chat.type != ChatType.PRIVATE:
+            await query.message.reply_text("请在机器人私聊中修改该设置。", protect_content=await is_content_protected())
+            return True
+        await execute_db(
+            "INSERT INTO bot_settings (setting_key, setting_value, updated_by) "
+            "VALUES (%s, 'true', %s) ON CONFLICT (setting_key) DO UPDATE SET "
+            "setting_value = CASE WHEN bot_settings.setting_value = 'true' "
+            "THEN 'false' ELSE 'true' END, "
+            "updated_by = EXCLUDED.updated_by, updated_at = NOW()",
+            (SEND_ALL_AT_ONCE_SETTING_KEY, query.from_user.id),
+            commit=True,
+        )
+        await show_ads_panel(update, context)
     elif action == "membership_toggle":
         currently_enabled = await is_membership_required()
         if not currently_enabled and not membership_configured():
             await query.message.reply_text(
                 "❌ 无法开启入群验证。请先在部署环境中设置 REQUIRED_GROUP_ID 和 GROUP_INVITE_LINK。"
-            )
+            , protect_content=await is_content_protected())
             return True
         new_value = "false" if currently_enabled else "true"
         await execute_db(
@@ -901,6 +1256,7 @@ async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
             "你可以先在 Telegram 输入框中设置粗体、斜体、链接等格式，也可以发送图片、视频或文件并填写说明文字。\n\n"
             "机器人会先显示预览，不会立即群发。发送 /adcancel 可取消。",
             parse_mode="HTML",
+            protect_content=await is_content_protected(),
         )
     elif action == "broadcast_cancel":
         context.user_data.pop("broadcast_state", None)
@@ -944,19 +1300,21 @@ async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
         context.user_data.pop("broadcast_state", None)
         context.user_data.pop("broadcast_draft", None)
     elif slot not in AD_SLOTS:
-        await query.message.reply_text("无效的广告位。")
+        await query.message.reply_text("无效的广告位。", protect_content=await is_content_protected())
     elif action == "slot":
         context.user_data.pop("ad_edit", None)
         await show_ad_slot_panel(update, context, slot)
+    elif action in {"colors", "color_pick", "color_save"}:
+        await handle_button_colors(update, context, slot, action, parts)
     elif action == "toggle":
         ad_state = await execute_db(
-            "SELECT enabled, ad_text, ad_text_html, button_url FROM ad_slots WHERE slot = %s",
+            "SELECT enabled, ad_text, ad_text_html, CASE WHEN buttons <> '[]'::jsonb THEN 'buttons' ELSE button_url END FROM ad_slots WHERE slot = %s",
             (slot,),
             fetch_one=True,
         )
         enabled, ad_text, ad_text_html, button_url = ad_state
         if not enabled and not (ad_text.strip() or ad_text_html.strip() or button_url.strip()):
-            await query.message.reply_text("⚠️ 请至少设置广告文字或按钮链接中的任意一项，再开启广告位。")
+            await query.message.reply_text("⚠️ 请至少设置广告文字或按钮链接中的任意一项，再开启广告位。", protect_content=await is_content_protected())
             return True
         await execute_db(
             "UPDATE ad_slots SET enabled = NOT enabled, updated_by = %s, updated_at = NOW() WHERE slot = %s",
@@ -966,16 +1324,26 @@ async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
         await show_ad_slot_panel(update, context, slot)
     elif action == "clear":
         await execute_db(
-            "UPDATE ad_slots SET enabled = FALSE, ad_text = '', ad_text_html = '', button_text = '查看详情', button_url = '', updated_by = %s, updated_at = NOW() WHERE slot = %s",
+            "UPDATE ad_slots SET enabled = FALSE, ad_text = '', ad_text_html = '', button_text = '查看详情', button_url = '', buttons = '[]'::jsonb, updated_by = %s, updated_at = NOW() WHERE slot = %s",
             (query.from_user.id, slot),
             commit=True,
         )
         context.user_data.pop("ad_edit", None)
         await show_ad_slot_panel(update, context, slot)
-    elif action in {"edit_text", "edit_url", "edit_button"}:
+    elif action in {"edit_text", "edit_url", "edit_button", "edit_buttons"}:
         field = action.removeprefix("edit_")
         context.user_data["ad_edit"] = {"slot": slot, "field": field}
         prompts = {
+            "buttons": (
+                "请发送完整按钮布局，每次保存会替换原布局：\n\n"
+                "单个：\n按钮文字 - t.me/LinkExample\n\n"
+                "同一行多个：\n按钮一 - t.me/LinkExample && 按钮二 - https://example.com\n\n"
+                "多行：每行填写一组按钮。\n"
+                "弹窗：\n按钮文字 - popup:弹窗文本\n\n"
+                "颜色无需输入：保存后返回广告位，点击「🎨 点选按钮颜色」即可。\n\n"
+                "最多 20 行、每行 8 个、共 40 个按钮；弹窗最多 200 字符。\n"
+                "发送 none 清空多按钮布局，恢复旧版单按钮（如已设置）。"
+            ),
             "text": (
                 f"请发送新的广告文案（最多 {MAX_AD_TEXT_LENGTH} 个字符）。\n"
                 "支持 Telegram 粗体、斜体、下划线、删除线、隐藏内容、代码和超链接格式。"
@@ -983,7 +1351,7 @@ async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
             "url": "请发送新的跳转链接（http、https 或 tg://），发送 none 可移除链接。",
             "button": "请发送新的按钮文字（最多 32 个字符）。",
         }
-        await query.message.reply_text(prompts[field] + "\n发送 /adcancel 可取消。")
+        await query.message.reply_text(prompts[field] + "\n发送 /adcancel 可取消。", protect_content=await is_content_protected())
     return True
 
 
@@ -993,9 +1361,35 @@ async def process_ad_admin_input(update: Update, context: ContextTypes.DEFAULT_T
         return False
     value = update.message.text.strip()
     slot, field = edit["slot"], edit["field"]
+    if field == "buttons":
+        try:
+            rows = parse_ad_buttons(value)
+        except ValueError as exc:
+            await update.message.reply_text(str(exc), protect_content=await is_content_protected())
+            return True
+        for row in rows:
+            for button in row:
+                if "popup" in button:
+                    body = button["popup"]
+                    await execute_db(
+                        "INSERT INTO ad_popups (id, body) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING",
+                        (hashlib.sha256(body.encode()).hexdigest()[:32], body), commit=True,
+                    )
+        await execute_db(
+            "UPDATE ad_slots SET buttons = %s::jsonb, updated_by = %s, updated_at = NOW() WHERE slot = %s",
+            (json.dumps(rows, ensure_ascii=False), update.effective_user.id, slot), commit=True,
+        )
+        context.user_data.pop("ad_edit", None)
+        await update.message.reply_text("✅ 按钮布局已保存。", protect_content=await is_content_protected())
+        await show_ad_slot_panel(update, context, slot)
+        ad = await get_ad(slot)
+        if rows:
+            preview = ("", "", "", False, rows)
+            await update.message.reply_text("按钮效果预览：", reply_markup=InlineKeyboardMarkup(ad_button_rows(preview)), protect_content=await is_content_protected())
+        return True
     if field == "text":
         if not value or len(value) > MAX_AD_TEXT_LENGTH:
-            await update.message.reply_text(f"文案必须为 1–{MAX_AD_TEXT_LENGTH} 个字符，请重新发送。")
+            await update.message.reply_text(f"文案必须为 1–{MAX_AD_TEXT_LENGTH} 个字符，请重新发送。", protect_content=await is_content_protected())
             return True
         # text_html 会保留管理员在 Telegram 中设置的链接、粗体、斜体等实体，
         # 同时自动转义手工输入的 HTML 标签，避免格式注入。
@@ -1010,19 +1404,19 @@ async def process_ad_admin_input(update: Update, context: ContextTypes.DEFAULT_T
             commit=True,
         )
         context.user_data.pop("ad_edit", None)
-        await update.message.reply_text("✅ 已保存，并保留原消息中的文字格式与超链接。")
+        await update.message.reply_text("✅ 已保存，并保留原消息中的文字格式与超链接。", protect_content=await is_content_protected())
         await show_ad_slot_panel(update, context, slot)
         return True
     elif field == "url":
         if value.lower() == "none":
             value = ""
         elif len(value) > 500 or not is_valid_ad_url(value):
-            await update.message.reply_text("链接无效。请发送 http、https 或 tg:// 开头的完整链接，或发送 none 移除。")
+            await update.message.reply_text("链接无效。请发送 http、https 或 tg:// 开头的完整链接，或发送 none 移除。", protect_content=await is_content_protected())
             return True
         column, value_to_save = "button_url", value
     else:
         if not value or len(value) > 32:
-            await update.message.reply_text("按钮文字必须为 1–32 个字符，请重新发送。")
+            await update.message.reply_text("按钮文字必须为 1–32 个字符，请重新发送。", protect_content=await is_content_protected())
             return True
         column, value_to_save = "button_text", value
 
@@ -1033,7 +1427,7 @@ async def process_ad_admin_input(update: Update, context: ContextTypes.DEFAULT_T
         commit=True,
     )
     context.user_data.pop("ad_edit", None)
-    await update.message.reply_text("✅ 已保存。")
+    await update.message.reply_text("✅ 已保存。", protect_content=await is_content_protected())
     await show_ad_slot_panel(update, context, slot)
     return True
 
@@ -1044,13 +1438,20 @@ async def ad_cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     context.user_data.pop("ad_edit", None)
     context.user_data.pop("broadcast_state", None)
     context.user_data.pop("broadcast_draft", None)
-    await update.effective_message.reply_text("已取消本次编辑。")
+    await update.effective_message.reply_text("已取消本次编辑。", protect_content=await is_content_protected())
     await show_ads_panel(update, context)
 
 # --- 按钮回调处理器 ---
 async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
 
+    if query.data.startswith("adpopup:"):
+        row = await execute_db("SELECT body FROM ad_popups WHERE id = %s", (query.data.split(":", 1)[1],), fetch_one=True)
+        try:
+            await query.answer(row[0] if row else "该弹窗已失效。", show_alert=True)
+        except BadRequest:
+            pass
+        return
     parts = query.data.split(":")
     if parts[0] == "ad":
         await handle_ad_callback(update, context, parts)
@@ -1081,7 +1482,21 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             try: await context.bot.delete_message(chat_id=query.message.chat_id, message_id=last_panel_id)
             except: pass
 
-    if action == "page":
+    if action == "keyword":
+        if query.message.chat.type != ChatType.PRIVATE:
+            return
+        share_id = parts[1]
+        owner = await execute_db("SELECT uploader_id FROM files WHERE share_id = %s", (share_id,), fetch_one=True)
+        if not owner or owner[0] != query.from_user.id:
+            await query.message.reply_text("您只能设置自己上传的资源关键词。", protect_content=await is_content_protected())
+            return
+        context.user_data['keyword_share_id'] = share_id
+        current = await execute_db("SELECT keyword FROM resource_keywords WHERE share_id = %s ORDER BY keyword", (share_id,), fetch_all=True)
+        await query.message.reply_text(
+            "当前关键词：" + ("、".join(row[0] for row in current) or "未设置") +
+            "\n请发送新关键词，多个词用逗号分隔（最多 10 个，每个最多 50 字）。\n关键词全局唯一，所有用户之间不能重复；重复时不保存，原设置不变。\n设置后群友发送完整关键词即可获取链接，链接消息 5 分钟后删除。\n发送“清除关键词”取消关联，/cancel 退出。"
+        , protect_content=await is_content_protected())
+    elif action == "page":
         await show_my_files_page(update, context, page=int(parts[1]))
     elif action == "spage":
         if len(parts) >= 3:
@@ -1096,14 +1511,14 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             result = await execute_db("SELECT uploader_id, message_id FROM files WHERE share_id = %s", (share_id,), fetch_one=True)
 
             if not result:
-                try: await query.message.reply_text("🤔 文件好像已经被删除了。")
+                try: await query.message.reply_text("🤔 文件好像已经被删除了。", protect_content=await is_content_protected())
                 except: pass
                 await show_my_files_page(update, context, page=current_page) # 刷新
                 return
 
             uploader_id, message_ids_str = result
             if uploader_id != user_id:
-                try: await query.message.reply_text("🚫 您没有权限删除此文件。")
+                try: await query.message.reply_text("🚫 您没有权限删除此文件。", protect_content=await is_content_protected())
                 except: pass
                 return
 
@@ -1127,7 +1542,7 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         share_id = parts[1]
         bot_username = context.bot_data.get('bot_username', '')
         link = f"https://t.me/{bot_username}?start={share_id}"
-        await query.message.reply_text(f"这是您选择的文件的分享链接：\n`{link}`", parse_mode="Markdown")
+        await query.message.reply_text(f"这是您选择的文件的分享链接：\n`{link}`", parse_mode="Markdown", protect_content=await is_content_protected())
     elif action == "noop":
         return
 
@@ -1143,7 +1558,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     context.user_data['session_message_ids'] = []
     context.user_data['session_file_count'] = 0
     keyboard = ReplyKeyboardMarkup([[KeyboardButton(text=FINISH_UPLOAD_BUTTON_TEXT)]], resize_keyboard=True, one_time_keyboard=False)
-    await update.message.reply_text("好的，请发送文件或相册。\n发送完毕后，点击“完成上传”生成链接。", reply_markup=keyboard)
+    await update.message.reply_text("好的，请发送文件或相册。\n发送完毕后，点击“完成上传”生成链接。", reply_markup=keyboard, protect_content=await is_content_protected())
 
 async def finish_upload_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_user: return
@@ -1152,17 +1567,17 @@ async def finish_upload_handler(update: Update, context: ContextTypes.DEFAULT_TY
     # 等待后台处理
     wait_count = 0
     if context.user_data.get('is_processing'):
-        wait_msg = await update.message.reply_text("⏳ 正在处理接收到的文件，请稍候...")
+        wait_msg = await update.message.reply_text("⏳ 正在处理接收到的文件，请稍候...", protect_content=await is_content_protected())
         while context.user_data.get('is_processing') and wait_count < 20:
             await asyncio.sleep(0.5)
             wait_count += 1
         try: await wait_msg.delete()
         except: pass
         if context.user_data.get('is_processing'):
-            await update.message.reply_text("文件仍在处理中，请稍等几秒后再次点击“完成上传”。")
+            await update.message.reply_text("文件仍在处理中，请稍等几秒后再次点击“完成上传”。", protect_content=await is_content_protected())
             return
     
-    processing_message = await update.message.reply_text("🔄 正在生成分享链接...")
+    processing_message = await update.message.reply_text("🔄 正在生成分享链接...", protect_content=await is_content_protected())
     user = update.effective_user
     user_id = user.id
     
@@ -1188,12 +1603,16 @@ async def finish_upload_handler(update: Update, context: ContextTypes.DEFAULT_TY
             
             ad = await get_ad("upload_done")
             user_message = (
-                f"🎉 <b>上传完成！</b>\n\n"
-                f"文件数：{total_files}\n"
-                f"🔗 <b>分享链接：</b>\n<code>{html.escape(final_link)}</code>"
-                f"{format_ad_html(ad)}"
+                f"🎉 <b>上传完成</b>\n\n"
+                f"已收好 {total_files} 个文件。\n\n"
+                f"🔗 <b>分享链接</b>\n<code>{html.escape(final_link)}</code>"
+                f"{format_ad_html(ad, include_link=False)}"
             )
-            await processing_message.edit_text(text=user_message, parse_mode="HTML", disable_web_page_preview=True)
+            await processing_message.edit_text(
+                text=user_message + "\n\n🔑 想让群友用关键词领取？点下方按钮设置。",
+                parse_mode="HTML", disable_web_page_preview=True,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔑 设置关键词", callback_data=f"keyword:{share_id}")]] + ad_button_rows(ad))
+            )
             
             # 日志
             escaped_link = escape_markdown_v2(final_link)
@@ -1210,17 +1629,17 @@ async def finish_upload_handler(update: Update, context: ContextTypes.DEFAULT_TY
     context.user_data.clear()
     context.user_data['state'] = 'default'
     keyboard = ReplyKeyboardMarkup([[KeyboardButton(text=UPLOAD_BUTTON_TEXT)]], resize_keyboard=True, one_time_keyboard=False)
-    await update.message.reply_text("会话结束。再次点击按钮开始新上传。", reply_markup=keyboard)
+    await update.message.reply_text("会话结束。再次点击按钮开始新上传。", reply_markup=keyboard, protect_content=await is_content_protected())
 
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_user: return
     if update.effective_chat.type != ChatType.PRIVATE:
-        await update.message.reply_text("请在私聊中使用。", quote=True)
+        await update.message.reply_text("请在私聊中使用。", do_quote=True, protect_content=await is_content_protected())
         return
     context.user_data.clear()
     context.user_data['state'] = 'default'
     keyboard = ReplyKeyboardMarkup([[KeyboardButton(text=UPLOAD_BUTTON_TEXT)]], resize_keyboard=True, one_time_keyboard=False)
-    await update.message.reply_text("✅ 已取消当前上传。", reply_markup=keyboard)
+    await update.message.reply_text("✅ 已取消当前上传。", reply_markup=keyboard, protect_content=await is_content_protected())
 
 async def process_and_collect_files_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     job = context.job
@@ -1255,7 +1674,7 @@ async def process_and_collect_files_job(context: ContextTypes.DEFAULT_TYPE) -> N
 async def file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat.type != ChatType.PRIVATE: return
     if context.user_data.get('state') != 'awaiting_file':
-        await update.message.reply_text("请先点击 '📤 上传文件' 按钮。")
+        await update.message.reply_text("请先点击 '📤 上传文件' 按钮。", protect_content=await is_content_protected())
         return
     
     user = update.effective_user
@@ -1269,7 +1688,7 @@ async def file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         group_context.setdefault('message_ids', []).append(update.message.message_id)
         if is_first_in_group:
             context.user_data['pending_file_jobs'] = context.user_data.get('pending_file_jobs', 0) + 1
-            try: await update.message.reply_text("收到相册，正在处理... 全部发完请点完成。", quote=True)
+            try: await update.message.reply_text("收到相册，正在处理... 全部发完请点完成。", do_quote=True, protect_content=await is_content_protected())
             except: pass
         
         for job in context.job_queue.get_jobs_by_name(job_name): 
@@ -1283,7 +1702,7 @@ async def file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
     else: 
         context.user_data['pending_file_jobs'] = context.user_data.get('pending_file_jobs', 0) + 1
-        try: await update.message.reply_text("收到文件...", quote=True)
+        try: await update.message.reply_text("收到文件...", do_quote=True, protect_content=await is_content_protected())
         except: pass
         context.job_queue.run_once(
             process_and_collect_files_job, 
@@ -1291,10 +1710,132 @@ async def file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             data=[user.id, update.effective_chat.id, [update.message.id]]
         )
 
+def normalize_keyword(value: str) -> str:
+    return unicodedata.normalize("NFKC", value).strip().casefold()
+
+
+def parse_keywords(value: str) -> list[str]:
+    keywords = [normalize_keyword(part) for part in re.split(r"[,，\n]", value) if part.strip()]
+    if len(keywords) != len(set(keywords)):
+        raise ValueError("关键词不能重复（英文大小写、全角半角及首尾空格差异视为相同），请修改后重新发送。")
+    if not keywords or len(keywords) > 10 or any(len(word) > 50 or word.startswith('/') for word in keywords):
+        raise ValueError("请设置 1～10 个关键词，每个最多 50 字，不能以 / 开头。")
+    return keywords
+
+
+async def replace_resource_keywords(share_id, user_id, keywords):
+    # Ownership check and replacement are one transaction; conflicts keep old keywords intact.
+    def run():
+        conn = db_pool.getconn()
+        try:
+            with conn:
+                with conn.cursor() as cursor:
+                    cursor.execute("SELECT uploader_id FROM files WHERE share_id = %s FOR UPDATE", (share_id,))
+                    owner = cursor.fetchone()
+                    if not owner or owner[0] != user_id:
+                        return False
+                    cursor.execute("DELETE FROM resource_keywords WHERE share_id = %s", (share_id,))
+                    for keyword in keywords:
+                        cursor.execute("INSERT INTO resource_keywords (keyword, share_id) VALUES (%s, %s)", (keyword, share_id))
+            return True
+        finally:
+            db_pool.putconn(conn)
+    return await asyncio.to_thread(run)
+
+
+async def save_keyword_input(update, context):
+    share_id = context.user_data['keyword_share_id']
+    try:
+        keywords = [] if update.message.text.strip() == "清除关键词" else parse_keywords(update.message.text)
+        saved = await replace_resource_keywords(share_id, update.effective_user.id, keywords)
+    except ValueError as exc:
+        await update.message.reply_text(str(exc), protect_content=await is_content_protected())
+        return
+    except psycopg2.errors.UniqueViolation:
+        await update.message.reply_text("其中有关键词已被其他资源使用，请换个关键词。原来的设置保持不变。", protect_content=await is_content_protected())
+        return
+    if not saved:
+        context.user_data.pop('keyword_share_id', None)
+        await update.message.reply_text("资源已删除，或您不是上传者。", protect_content=await is_content_protected())
+        return
+    context.user_data.pop('keyword_share_id', None)
+    await update.message.reply_text(
+        "✅ 已设置关键词：" + "、".join(keywords) +
+        "\n将机器人加入群并设为管理员后，群友发送完整关键词即可获取资源。链接消息 5 分钟后自动删除。"
+        if keywords else "✅ 已清除关键词，原分享链接仍可使用。"
+    , protect_content=await is_content_protected())
+
+
+async def group_keyword_handler(update, context):
+    if not update.message or not update.effective_user or update.effective_user.is_bot:
+        return
+    keyword = normalize_keyword(update.message.text)
+    if not keyword or len(keyword) > 50:
+        return
+    row = await execute_db(
+        "SELECT f.share_id, f.message_id FROM resource_keywords k JOIN files f ON f.share_id = k.share_id WHERE k.keyword = %s",
+        (keyword,), fetch_one=True,
+    )
+    if not row:
+        return
+    file_count = len([i for i in (row[1] or "").split(',') if i.strip()])
+    link = f"https://t.me/{context.bot_data['bot_username']}?start={row[0]}"
+    message = await update.message.reply_text(
+        f"🔑 关键词：{keyword}\n📦 {file_count} 个文件\n🔗 {link}\n\n⏳ 本消息将在 5 分钟后自动删除。",
+        disable_web_page_preview=True,
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📥 获取资源", url=link)]])
+    , protect_content=await is_content_protected())
+    try:
+        await execute_db(
+            "INSERT INTO pending_link_deletions (chat_id, message_id) VALUES (%s, %s)",
+            (message.chat_id, message.message_id), commit=True,
+        )
+    except Exception:
+        # Never leave an untracked resource reply when persistence fails.
+        await message.delete()
+        raise
+
+
+async def delete_expired_links(context):
+    rows = await execute_db(
+        "SELECT chat_id, message_id FROM pending_link_deletions WHERE delete_at <= NOW() ORDER BY delete_at LIMIT 100",
+        fetch_all=True,
+    )
+    for chat_id, message_id in rows:
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
+        except RetryAfter as exc:
+            delay = exc.retry_after.total_seconds() if hasattr(exc.retry_after, 'total_seconds') else exc.retry_after
+            await execute_db(
+                "UPDATE pending_link_deletions SET delete_at = NOW() + %s * INTERVAL '1 second' WHERE chat_id = %s AND message_id = %s",
+                (delay + 1, chat_id, message_id), commit=True,
+            )
+            return
+        except (BadRequest, Forbidden) as exc:
+            if isinstance(exc, BadRequest) and "message to delete not found" in str(exc).lower():
+                pass
+            else:
+                logger.warning("资源链接消息删除失败，稍后重试：chat_id=%s message_id=%s error=%s", chat_id, message_id, type(exc).__name__)
+                await execute_db(
+                    "UPDATE pending_link_deletions SET delete_at = NOW() + INTERVAL '5 minutes' WHERE chat_id = %s AND message_id = %s",
+                    (chat_id, message_id), commit=True,
+                )
+                continue
+        except NetworkError:
+            return  # Keep persisted tasks for the next sweep, including after restart.
+        await execute_db("DELETE FROM pending_link_deletions WHERE chat_id = %s AND message_id = %s", (chat_id, message_id), commit=True)
+
+
 async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat.type == ChatType.CHANNEL: return
     if not update.effective_user: return
+    if update.effective_chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+        await group_keyword_handler(update, context)
+        return
     if update.effective_chat.type != ChatType.PRIVATE: return
+    if context.user_data.get('keyword_share_id'):
+        await save_keyword_input(update, context)
+        return
     if await process_ad_admin_input(update, context):
         return
     bot_username = context.bot_data.get('bot_username', '')
@@ -1305,14 +1846,16 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         context.args = [match.group(1)]
         await start(update, context)
     elif context.user_data.get('state') == 'awaiting_file':
-        await update.message.reply_text("请发送文件，或者点击“完成上传”。")
+        await update.message.reply_text("请发送文件，或者点击“完成上传”。", protect_content=await is_content_protected())
     else:
-        await update.message.reply_text("请点击 '📤 上传文件' 按钮开始。")
+        await update.message.reply_text("请点击 '📤 上传文件' 按钮开始。", protect_content=await is_content_protected())
 
 # --- ★★★ 必须添加：初始化后回调 ★★★ ---
 async def post_init(application: Application) -> None:
     bot_info = await application.bot.get_me()
     application.bot_data['bot_username'] = bot_info.username
+    application.job_queue.run_repeating(delete_expired_links, interval=5, first=1,
+                                        name="delete_expired_resource_links")
     logger.info(f"机器人 {bot_info.username} 已成功初始化。")
 
 
@@ -1353,11 +1896,12 @@ def main() -> None:
     )
     
     if PROXY_URL:
-        builder.proxy_url(PROXY_URL)
-        logger.info(f"正在使用代理: {PROXY_URL}")
+        builder.proxy(PROXY_URL)
+        logger.info("正在使用已配置的代理。")
         
     application = builder.build()
 
+    application.add_handler(TypeHandler(Update, ignore_channel_sync), group=-3)
     application.add_handler(TypeHandler(Update, track_user), group=-2)
     application.add_handler(
         MessageHandler(filters.ALL & ~filters.COMMAND, capture_broadcast_message),
@@ -1370,9 +1914,9 @@ def main() -> None:
     application.add_handler(CommandHandler("id", id_command))
     application.add_handler(CommandHandler("ads", ads_command))
     application.add_handler(CommandHandler("adcancel", ad_cancel_command))
-    application.add_handler(MessageHandler(filters.TEXT & filters.Regex(f'^{UPLOAD_BUTTON_TEXT}$'), button_handler))
-    application.add_handler(MessageHandler(filters.TEXT & filters.Regex(f'^{FINISH_UPLOAD_BUTTON_TEXT}$'), finish_upload_handler))
-    application.add_handler(MessageHandler(filters.PHOTO | filters.VIDEO | filters.AUDIO | filters.Document.ALL & ~filters.ChatType.CHANNEL, file_handler))
+    application.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & filters.Regex(f'^{UPLOAD_BUTTON_TEXT}$'), button_handler))
+    application.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & filters.Regex(f'^{FINISH_UPLOAD_BUTTON_TEXT}$'), finish_upload_handler))
+    application.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VIDEO | filters.AUDIO | filters.Document.ALL), file_handler))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_message_handler))
     application.add_handler(CallbackQueryHandler(button_callback_handler))
     application.add_error_handler(error_handler)
