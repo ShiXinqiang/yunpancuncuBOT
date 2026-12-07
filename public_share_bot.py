@@ -7,8 +7,10 @@ import functools
 import html
 import json
 import hashlib
+import time
 import unicodedata
-from urllib.parse import urlparse
+from datetime import datetime, timedelta, timezone
+from urllib.parse import quote, urlparse
 from typing import List, Optional, Tuple
 from dotenv import load_dotenv
 
@@ -53,6 +55,10 @@ logger = logging.getLogger(__name__)
 # --- 常量 ---
 UPLOAD_BUTTON_TEXT = "📤 上传文件"
 FINISH_UPLOAD_BUTTON_TEXT = "✅ 完成上传"
+MENU_RECOMMEND_TEXT = "⌘ 推荐"
+MENU_SEARCH_TEXT = "🔍 搜索"
+MENU_FAVORITES_TEXT = "♡ 收藏"
+MENU_HISTORY_TEXT = "📺 看过"
 FILES_PER_PAGE = 10
 MAX_AD_TEXT_LENGTH = 800
 AD_SLOTS = {
@@ -65,6 +71,41 @@ CONTENT_PROTECTION_SETTING_KEY = "protect_content"
 RESOURCE_TTL_SETTING_KEY = "resource_message_ttl"
 SEND_ALL_AT_ONCE_SETTING_KEY = "send_all_at_once"
 RESOURCE_TTL_OPTIONS = {0: "关闭", 1800: "30 分钟", 3600: "1 小时", 7200: "2 小时"}
+ANALYTICS_TZ = timezone(timedelta(hours=8))
+LIVE_DASHBOARD_DEBOUNCE_SECONDS = 3
+LIVE_DASHBOARD_POLL_SECONDS = 60
+LIVE_DASHBOARD_JOB_NAME = "refresh_live_analytics_dashboards_debounced"
+LIVE_DASHBOARD_PERIODIC_JOB_NAME = "refresh_live_analytics_dashboards_periodic"
+BOT_CONCURRENT_UPDATES = 64
+HTTP_CONNECTION_POOL_SIZE = 64
+SETTINGS_CACHE_TTL_SECONDS = 30.0
+AD_CACHE_TTL_SECONDS = 30.0
+TRACK_USER_CACHE_TTL_SECONDS = 600.0
+TRACK_USER_CACHE_MAX_SIZE = 20000
+
+_settings_cache: dict[str, Tuple[float, Optional[str]]] = {}
+_ad_cache: dict[str, Tuple[float, Optional[Tuple]]] = {}
+_tracked_users_cache: dict[int, Tuple[float, Optional[str], Optional[str]]] = {}
+
+
+def invalidate_setting_cache(key: Optional[str] = None) -> None:
+    if key is None:
+        _settings_cache.clear()
+    else:
+        _settings_cache.pop(key, None)
+
+
+def invalidate_ad_cache(slot: Optional[str] = None) -> None:
+    if slot is None:
+        _ad_cache.clear()
+    else:
+        _ad_cache.pop(slot, None)
+
+
+def clear_runtime_caches() -> None:
+    _settings_cache.clear()
+    _ad_cache.clear()
+    _tracked_users_cache.clear()
 
 
 def parse_admin_ids(raw_value: str) -> set[int]:
@@ -108,7 +149,7 @@ def init_database_pool() -> None:
     try:
         # execute_db 会在线程池中运行，必须使用线程安全的连接池。
         db_pool = pool.ThreadedConnectionPool(
-            1, 20,
+            2, 30,
             dsn=DATABASE_URL,
             connect_timeout=10,
         )
@@ -277,6 +318,46 @@ def setup_database():
                 PRIMARY KEY (chat_id, message_id)
             )
         """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS share_visits (
+                id BIGSERIAL PRIMARY KEY,
+                share_id TEXT NOT NULL,
+                user_id BIGINT NOT NULL,
+                username TEXT,
+                full_name TEXT,
+                visited_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_share_visits_visited_at ON share_visits(visited_at DESC)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_share_visits_share_visited ON share_visits(share_id, visited_at DESC)")
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS live_analytics_dashboards (
+                chat_id BIGINT PRIMARY KEY,
+                message_id BIGINT NOT NULL,
+                active BOOLEAN NOT NULL DEFAULT TRUE,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS user_favorites (
+                user_id BIGINT NOT NULL,
+                share_id TEXT NOT NULL REFERENCES files(share_id) ON DELETE CASCADE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (user_id, share_id)
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_user_favorites_user_created ON user_favorites(user_id, created_at DESC)")
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS share_likes (
+                user_id BIGINT NOT NULL,
+                share_id TEXT NOT NULL REFERENCES files(share_id) ON DELETE CASCADE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (user_id, share_id)
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_share_likes_share ON share_likes(share_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_bot_users_first_seen ON bot_users(first_seen)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_timestamp ON files(timestamp DESC)")
         conn.commit()
         cursor.close()
         logger.info("数据库表结构检查完毕。")
@@ -434,10 +515,34 @@ async def handle_button_colors(update, context, slot, action, parts):
         (json.dumps(rows, ensure_ascii=False), query.from_user.id, slot,
          json.dumps(state["original"], ensure_ascii=False), state["label"], state["url"]), fetch_one=True, commit=True)
     notice = "✅ 颜色已保存。\n\n" if saved else "按钮内容刚刚发生变化，请重新选择。\n\n"
+    if saved:
+        invalidate_ad_cache(slot)
     await show_button_colors(update, context, slot, notice)
 
 
+async def _get_setting_value(key: str) -> Optional[str]:
+    now = time.monotonic()
+    if db_pool is not None:
+        cached = _settings_cache.get(key)
+        if cached and now - cached[0] < SETTINGS_CACHE_TTL_SECONDS:
+            return cached[1]
+    row = await execute_db(
+        "SELECT setting_value FROM bot_settings WHERE setting_key = %s",
+        (key,),
+        fetch_one=True,
+    )
+    value = str(row[0]) if row and row[0] is not None else None
+    if db_pool is not None:
+        _settings_cache[key] = (now, value)
+    return value
+
+
 async def get_ad(slot: str) -> Optional[Tuple[str, str, str, bool]]:
+    now = time.monotonic()
+    if db_pool is not None:
+        cached = _ad_cache.get(slot)
+        if cached and now - cached[0] < AD_CACHE_TTL_SECONDS:
+            return cached[1]
     result = await execute_db(
         '''
         SELECT COALESCE(NULLIF(ad_text_html, ''), ad_text), button_text, button_url,
@@ -449,6 +554,8 @@ async def get_ad(slot: str) -> Optional[Tuple[str, str, str, bool]]:
         (slot,),
         fetch_one=True,
     )
+    if db_pool is not None:
+        _ad_cache[slot] = (now, result)
     return result
 
 
@@ -456,14 +563,15 @@ def format_ad_html(ad: Optional[Tuple[str, str, str, bool]], include_link: bool 
     if not ad:
         return ""
     ad_text, button_text, button_url, text_is_html = ad[:4]
-    block = "\n\n📢 <b>广告</b>"
+    parts = []
     if ad_text:
-        rendered_text = ad_text if text_is_html else html.escape(ad_text)
-        block += f"\n{rendered_text}"
+        parts.append(ad_text if text_is_html else html.escape(ad_text))
     if button_url and include_link:
         label = html.escape(button_text or "查看详情")
-        block += f'\n<a href="{html.escape(button_url, quote=True)}">🔗 {label}</a>'
-    return block
+        parts.append(f'<a href="{html.escape(button_url, quote=True)}">🔗 {label}</a>')
+    if not parts:
+        return ""
+    return "\n\n" + "\n".join(parts)
 
 
 async def ignore_channel_sync(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -478,7 +586,16 @@ async def track_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     user = update.effective_user
     if not user or user.is_bot:
         return
-    await execute_db(
+    now = time.monotonic()
+    cached = _tracked_users_cache.get(user.id)
+    if (
+        cached
+        and now - cached[0] < TRACK_USER_CACHE_TTL_SECONDS
+        and cached[1] == user.username
+        and cached[2] == user.full_name
+    ):
+        return
+    row = await execute_db(
         '''
         INSERT INTO bot_users (user_id, username, full_name)
         VALUES (%s, %s, %s)
@@ -491,27 +608,28 @@ async def track_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
            OR bot_users.username IS DISTINCT FROM EXCLUDED.username
            OR bot_users.full_name IS DISTINCT FROM EXCLUDED.full_name
            OR bot_users.is_blocked = TRUE
+        RETURNING (xmax = 0)
         ''',
         (user.id, user.username, user.full_name),
+        fetch_one=True,
         commit=True,
     )
+    if len(_tracked_users_cache) >= TRACK_USER_CACHE_MAX_SIZE:
+        _tracked_users_cache.clear()
+    _tracked_users_cache[user.id] = (now, user.username, user.full_name)
+    if row and row[0]:
+        schedule_live_dashboard_refresh(context)
 
 
 async def get_resource_ttl() -> int:
-    row = await execute_db(
-        "SELECT setting_value FROM bot_settings WHERE setting_key = %s",
-        (RESOURCE_TTL_SETTING_KEY,), fetch_one=True,
-    )
-    value = str(row[0]) if row else "3600"
+    value = await _get_setting_value(RESOURCE_TTL_SETTING_KEY)
+    value = value if value is not None else "3600"
     return int(value) if value in {str(v) for v in RESOURCE_TTL_OPTIONS} else 3600
 
 
 async def is_send_all_at_once() -> bool:
-    row = await execute_db(
-        "SELECT setting_value FROM bot_settings WHERE setting_key = %s",
-        (SEND_ALL_AT_ONCE_SETTING_KEY,), fetch_one=True,
-    )
-    return bool(row and str(row[0]).lower() == "true")
+    value = await _get_setting_value(SEND_ALL_AT_ONCE_SETTING_KEY)
+    return bool(value and value.lower() == "true")
 
 
 async def schedule_resource_deletion(bot, chat_id, message_ids, seconds):
@@ -531,22 +649,14 @@ async def schedule_resource_deletion(bot, chat_id, message_ids, seconds):
 
 
 async def is_content_protected() -> bool:
-    """每次发送时读取开关，使管理员修改立即生效。"""
-    row = await execute_db(
-        "SELECT setting_value FROM bot_settings WHERE setting_key = %s",
-        (CONTENT_PROTECTION_SETTING_KEY,),
-        fetch_one=True,
-    )
-    return bool(row and row[0].lower() == "true")
+    """读取防转发开关（带 30 秒内存缓存，管理员修改时立即失效）。"""
+    value = await _get_setting_value(CONTENT_PROTECTION_SETTING_KEY)
+    return bool(value and value.lower() == "true")
 
 
 async def is_membership_required() -> bool:
-    row = await execute_db(
-        "SELECT setting_value FROM bot_settings WHERE setting_key = %s",
-        (MEMBERSHIP_SETTING_KEY,),
-        fetch_one=True,
-    )
-    return bool(row and row[0].lower() == "true")
+    value = await _get_setting_value(MEMBERSHIP_SETTING_KEY)
+    return bool(value and value.lower() == "true")
 
 
 def membership_configured() -> bool:
@@ -657,8 +767,430 @@ def create_pagination_keyboard(current_page: int, total_pages: int, callback_pre
     if ends_row: keyboard.append(ends_row)
     return keyboard
 
+# --- 主键盘与资源交互面板 ---
+def build_main_reply_keyboard(user_id: Optional[int] = None) -> ReplyKeyboardMarkup:
+    rows = [
+        [
+            KeyboardButton(text=MENU_RECOMMEND_TEXT, style="danger"),
+            KeyboardButton(text=MENU_SEARCH_TEXT, style="danger"),
+        ],
+        [
+            KeyboardButton(text=MENU_FAVORITES_TEXT, style="danger"),
+            KeyboardButton(text=MENU_HISTORY_TEXT, style="danger"),
+        ],
+    ]
+    return ReplyKeyboardMarkup(
+        rows,
+        resize_keyboard=True,
+        one_time_keyboard=False,
+        input_field_placeholder="请发送口令...",
+    )
+
+
+def build_two_column_resource_rows(
+    items: List[Tuple[str, str]],
+    bot_username: str,
+) -> List[List[InlineKeyboardButton]]:
+    rows: List[List[InlineKeyboardButton]] = []
+    for idx in range(0, len(items), 2):
+        pair = items[idx : idx + 2]
+        row = []
+        for share_id, title in pair:
+            label = _truncate_caption(title, 14)
+            url = f"https://t.me/{bot_username}?start={share_id}"
+            row.append(InlineKeyboardButton(label, url=url))
+        rows.append(row)
+    return rows
+
+
+def build_resource_control_panel(
+    share_id: str,
+    title: str,
+    total_files: int,
+    bot_username: str,
+    resource_ttl: int,
+    is_favorited: bool,
+    like_count: int,
+    pagination_rows: Optional[List[List[InlineKeyboardButton]]] = None,
+    page: int = 1,
+    total_pages: int = 1,
+    send_all: bool = True,
+) -> Tuple[str, InlineKeyboardMarkup]:
+    safe_title = html.escape(_truncate_caption(title, 28))
+    header = f"☁️ 口令 <b>{safe_title}</b> 共 {total_files} 个媒体"
+    if not send_all and total_pages > 1:
+        header += f" · 第 {page}/{total_pages} 页"
+    if resource_ttl and resource_ttl in RESOURCE_TTL_OPTIONS:
+        notice = f"⏰ 当前媒体阅后即焚（{RESOURCE_TTL_OPTIONS[resource_ttl]}后自动清理），请及时查看或加入收藏~"
+    else:
+        notice = "⏰ 当前媒体阅后即焚，请及时查看或加入收藏~"
+    text = f"{header}\n\n<blockquote>{notice}</blockquote>"
+
+    share_url = f"https://t.me/{bot_username}?start={share_id}"
+    forward_url = f"https://t.me/share/url?url={quote(share_url, safe='')}&text={quote(_truncate_caption(title, 28), safe='')}"
+    fav_label = "✅ 已收藏" if is_favorited else "⭐ 加入收藏"
+
+    keyboard: List[List[InlineKeyboardButton]] = []
+    if pagination_rows:
+        keyboard.extend(pagination_rows)
+    keyboard.append([
+        InlineKeyboardButton(fav_label, callback_data=f"fav:{share_id}"),
+        InlineKeyboardButton("👁 再次查看", url=share_url),
+    ])
+    keyboard.append([
+        InlineKeyboardButton("❌ 关闭", callback_data="close_panel"),
+        InlineKeyboardButton(f"❤️ {like_count}", callback_data=f"like:{share_id}"),
+        InlineKeyboardButton("📤 分享", url=forward_url),
+    ])
+    return text, InlineKeyboardMarkup(keyboard)
+
+
+RECOMMEND_TAB_META = {
+    "hot": ("• <b>热搜</b>\n\n精心整理的全网最受关注的热点事件，让你不错过每一场好戏。"),
+    "latest": ("• <b>最新</b>\n\n最新收录的精选资源，第一时间抢先看。"),
+    "random": ("• <b>随机看</b>\n\n随机为你挑选热门资源，发现意外惊喜。"),
+}
+
+
+def build_recommend_panel(
+    tab: str,
+    items: List[Tuple[str, str]],
+    bot_username: str,
+    extra_rows: Optional[List[List[InlineKeyboardButton]]] = None,
+) -> Tuple[str, InlineKeyboardMarkup]:
+    active_tab = tab if tab in RECOMMEND_TAB_META else "hot"
+    text = RECOMMEND_TAB_META[active_tab]
+    if not items:
+        text += "\n\n📭 暂无可推荐的资源。"
+
+    tab_row = [
+        InlineKeyboardButton(
+            "🔥 热搜榜 ·" if active_tab == "hot" else "🔥 热搜榜",
+            callback_data="rec:hot",
+            style="danger",
+        ),
+        InlineKeyboardButton(
+            "🆕 最新 ·" if active_tab == "latest" else "🆕 最新",
+            callback_data="rec:latest",
+            style="success",
+        ),
+        InlineKeyboardButton(
+            "🎲 随机看 ·" if active_tab == "random" else "🎲 随机看",
+            callback_data="rec:random",
+            style="primary",
+        ),
+    ]
+    keyboard: List[List[InlineKeyboardButton]] = [tab_row]
+    keyboard.extend(build_two_column_resource_rows(items, bot_username))
+    if extra_rows:
+        keyboard.extend(extra_rows)
+    return text, InlineKeyboardMarkup(keyboard)
+
+
+def resolve_resource_title(
+    keyword: Optional[str],
+    file_caption: Optional[str],
+    share_id: str,
+) -> str:
+    if keyword and keyword.strip():
+        return keyword.strip()
+    if file_caption:
+        cleaned = file_caption.strip()
+        if cleaned and not cleaned.startswith("批量上传"):
+            return cleaned
+    return f"资源 {share_id[:6]}"
+
+
+async def fetch_random_share_id() -> Optional[str]:
+    row = await execute_db(
+        """
+        SELECT f.share_id
+        FROM files f
+        WHERE EXISTS (SELECT 1 FROM resource_keywords rk WHERE rk.share_id = f.share_id)
+        ORDER BY RANDOM()
+        LIMIT 1
+        """,
+        fetch_one=True,
+    )
+    if row:
+        return row[0]
+    fallback = await execute_db(
+        "SELECT share_id FROM files ORDER BY RANDOM() LIMIT 1",
+        fetch_one=True,
+    )
+    return fallback[0] if fallback else None
+
+
+async def get_share_panel_meta(
+    share_id: str,
+    user_id: Optional[int],
+    fallback_caption: str,
+) -> Tuple[str, bool, int]:
+    row = await execute_db(
+        """
+        SELECT
+            (SELECT rk.keyword FROM resource_keywords rk WHERE rk.share_id = %s ORDER BY rk.keyword LIMIT 1),
+            CASE WHEN %s IS NOT NULL THEN EXISTS(
+                SELECT 1 FROM user_favorites WHERE user_id = %s AND share_id = %s
+            ) ELSE FALSE END,
+            (SELECT COUNT(*) FROM share_likes WHERE share_id = %s)
+        """,
+        (share_id, user_id, user_id, share_id, share_id),
+        fetch_one=True,
+    )
+    keyword = row[0] if row else None
+    is_favorited = bool(row[1]) if row else False
+    like_count = int(row[2]) if row else 0
+    title = resolve_resource_title(keyword, fallback_caption, share_id)
+    return title, is_favorited, like_count
+
+
+async def fetch_recommend_items(tab: str, limit: int = 10) -> List[Tuple[str, str]]:
+    if tab == "latest":
+        rows = await execute_db(
+            """
+            SELECT f.share_id,
+                   (SELECT rk.keyword FROM resource_keywords rk WHERE rk.share_id = f.share_id ORDER BY rk.keyword LIMIT 1),
+                   f.file_caption
+            FROM files f
+            WHERE EXISTS (SELECT 1 FROM resource_keywords rk WHERE rk.share_id = f.share_id)
+            ORDER BY f.timestamp DESC
+            LIMIT %s
+            """,
+            (limit,),
+            fetch_all=True,
+        )
+    elif tab == "random":
+        rows = await execute_db(
+            """
+            SELECT f.share_id,
+                   (SELECT rk.keyword FROM resource_keywords rk WHERE rk.share_id = f.share_id ORDER BY rk.keyword LIMIT 1),
+                   f.file_caption
+            FROM files f
+            WHERE EXISTS (SELECT 1 FROM resource_keywords rk WHERE rk.share_id = f.share_id)
+            ORDER BY RANDOM()
+            LIMIT %s
+            """,
+            (limit,),
+            fetch_all=True,
+        )
+    else:
+        rows = await execute_db(
+            """
+            SELECT f.share_id,
+                   (SELECT rk.keyword FROM resource_keywords rk WHERE rk.share_id = f.share_id ORDER BY rk.keyword LIMIT 1),
+                   f.file_caption
+            FROM files f
+            LEFT JOIN (
+                SELECT share_id, COUNT(*) AS cnt
+                FROM share_visits
+                WHERE visited_at >= NOW() - INTERVAL '7 days'
+                GROUP BY share_id
+            ) v ON v.share_id = f.share_id
+            WHERE EXISTS (SELECT 1 FROM resource_keywords rk WHERE rk.share_id = f.share_id)
+            ORDER BY COALESCE(v.cnt, 0) DESC, f.timestamp DESC
+            LIMIT %s
+            """,
+            (limit,),
+            fetch_all=True,
+        )
+    return [(r[0], resolve_resource_title(r[1], r[2], r[0])) for r in (rows or [])]
+
+
+async def show_recommend_panel(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    tab: str = "hot",
+) -> None:
+    bot_username = context.bot_data.get("bot_username", "")
+    items = await fetch_recommend_items(tab, limit=10)
+    home_ad = await get_ad("home")
+    extra_rows = ad_button_rows(home_ad)
+    text, markup = build_recommend_panel(tab, items, bot_username, extra_rows=extra_rows)
+    if update.callback_query:
+        try:
+            await update.callback_query.edit_message_text(
+                text,
+                parse_mode="HTML",
+                reply_markup=markup,
+                disable_web_page_preview=True,
+            )
+        except BadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                raise
+    else:
+        await update.effective_message.reply_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=markup,
+            disable_web_page_preview=True,
+            protect_content=await is_content_protected(),
+        )
+
+
+async def show_favorites_panel(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    page: int = 1,
+) -> None:
+    user = update.effective_user
+    if not user:
+        return
+    bot_username = context.bot_data.get("bot_username", "")
+    per_page = 10
+    total_row = await execute_db(
+        "SELECT COUNT(*) FROM user_favorites uf JOIN files f ON f.share_id = uf.share_id WHERE uf.user_id = %s",
+        (user.id,),
+        fetch_one=True,
+    )
+    total = int(total_row[0]) if total_row else 0
+    if total == 0:
+        text = "⭐ <b>我的收藏</b>\n\n📭 你还没有收藏任何资源，打开资源后点击「⭐ 加入收藏」即可保存。"
+        if update.callback_query:
+            await update.callback_query.edit_message_text(text, parse_mode="HTML")
+        else:
+            await update.effective_message.reply_text(text, parse_mode="HTML", protect_content=await is_content_protected())
+        return
+    total_pages = (total + per_page - 1) // per_page
+    page = max(1, min(page, total_pages))
+    offset = (page - 1) * per_page
+    rows = await execute_db(
+        """
+        SELECT f.share_id,
+               (SELECT rk.keyword FROM resource_keywords rk WHERE rk.share_id = f.share_id ORDER BY rk.keyword LIMIT 1),
+               f.file_caption
+        FROM user_favorites uf
+        JOIN files f ON f.share_id = uf.share_id
+        WHERE uf.user_id = %s
+        ORDER BY uf.created_at DESC
+        LIMIT %s OFFSET %s
+        """,
+        (user.id, per_page, offset),
+        fetch_all=True,
+    )
+    items = [(r[0], resolve_resource_title(r[1], r[2], r[0])) for r in (rows or [])]
+    keyboard = build_two_column_resource_rows(items, bot_username)
+    if total_pages > 1:
+        keyboard.extend(create_pagination_keyboard(page, total_pages, "favpage"))
+    text = f"⭐ <b>我的收藏</b>（共 {total} 个 · 第 {page}/{total_pages} 页）"
+    markup = InlineKeyboardMarkup(keyboard)
+    if update.callback_query:
+        await update.callback_query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+    else:
+        await update.effective_message.reply_text(text, parse_mode="HTML", reply_markup=markup, protect_content=await is_content_protected())
+
+
+async def show_history_panel(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    page: int = 1,
+) -> None:
+    user = update.effective_user
+    if not user:
+        return
+    bot_username = context.bot_data.get("bot_username", "")
+    per_page = 10
+    total_row = await execute_db(
+        "SELECT COUNT(DISTINCT v.share_id) FROM share_visits v JOIN files f ON f.share_id = v.share_id WHERE v.user_id = %s",
+        (user.id,),
+        fetch_one=True,
+    )
+    total = int(total_row[0]) if total_row else 0
+    if total == 0:
+        text = "📺 <b>最近看过</b>\n\n📭 你还没有浏览记录，去「⌘ 推荐」逛逛吧~"
+        if update.callback_query:
+            await update.callback_query.edit_message_text(text, parse_mode="HTML")
+        else:
+            await update.effective_message.reply_text(text, parse_mode="HTML", protect_content=await is_content_protected())
+        return
+    total_pages = (total + per_page - 1) // per_page
+    page = max(1, min(page, total_pages))
+    offset = (page - 1) * per_page
+    rows = await execute_db(
+        """
+        SELECT f.share_id,
+               (SELECT rk.keyword FROM resource_keywords rk WHERE rk.share_id = f.share_id ORDER BY rk.keyword LIMIT 1),
+               f.file_caption,
+               MAX(v.visited_at) AS last_at
+        FROM share_visits v
+        JOIN files f ON f.share_id = v.share_id
+        WHERE v.user_id = %s
+        GROUP BY f.share_id, f.file_caption
+        ORDER BY last_at DESC
+        LIMIT %s OFFSET %s
+        """,
+        (user.id, per_page, offset),
+        fetch_all=True,
+    )
+    items = [(r[0], resolve_resource_title(r[1], r[2], r[0])) for r in (rows or [])]
+    keyboard = build_two_column_resource_rows(items, bot_username)
+    if total_pages > 1:
+        keyboard.extend(create_pagination_keyboard(page, total_pages, "histpage"))
+    text = f"📺 <b>最近看过</b>（共 {total} 个 · 第 {page}/{total_pages} 页）"
+    markup = InlineKeyboardMarkup(keyboard)
+    if update.callback_query:
+        await update.callback_query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+    else:
+        await update.effective_message.reply_text(text, parse_mode="HTML", reply_markup=markup, protect_content=await is_content_protected())
+
+
+async def show_search_results(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    query_text: str,
+) -> None:
+    keyword = normalize_keyword(query_text)
+    if not keyword:
+        await update.effective_message.reply_text(
+            "🔍 <b>搜索资源</b>\n\n请发送口令或关键词进行搜索~",
+            parse_mode="HTML",
+            protect_content=await is_content_protected(),
+        )
+        return
+    bot_username = context.bot_data.get("bot_username", "")
+    like_pattern = f"%{keyword}%"
+    rows = await execute_db(
+        """
+        SELECT DISTINCT ON (f.share_id) f.share_id,
+               rk.keyword,
+               f.file_caption,
+               CASE WHEN LOWER(COALESCE(rk.keyword, '')) = LOWER(%s) THEN 0 ELSE 1 END AS exact_rank,
+               f.timestamp
+        FROM files f
+        LEFT JOIN resource_keywords rk ON rk.share_id = f.share_id
+        WHERE rk.keyword ILIKE %s OR (f.file_caption NOT LIKE '批量上传%%' AND f.file_caption ILIKE %s)
+        ORDER BY f.share_id, exact_rank ASC
+        LIMIT 20
+        """,
+        (keyword, like_pattern, like_pattern),
+        fetch_all=True,
+    )
+    sorted_rows = sorted(rows or [], key=lambda r: (r[3], -(r[4].timestamp() if r[4] else 0)))[:10]
+    if not sorted_rows:
+        await update.effective_message.reply_text(
+            f"📭 未找到与「<b>{html.escape(keyword)}</b>」相关的资源，换个关键词试试吧~",
+            parse_mode="HTML",
+            protect_content=await is_content_protected(),
+        )
+        return
+    items = [(r[0], resolve_resource_title(r[1], r[2], r[0])) for r in sorted_rows]
+    keyboard = build_two_column_resource_rows(items, bot_username)
+    await update.effective_message.reply_text(
+        f"🔍 <b>搜索「{html.escape(keyword)}」</b>（共 {len(items)} 条结果）",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        protect_content=await is_content_protected(),
+    )
+
+
 # --- 分页显示分享文件 ---
-async def show_shared_files_page(update: Update, context: ContextTypes.DEFAULT_TYPE, share_id: str, page: int = 1):
+async def show_shared_files_page(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    share_id: str,
+    page: int = 1,
+    record_visit: bool = False,
+):
     try:
         # ★ 改为异步 DB 查询
         result = await execute_db(
@@ -672,12 +1204,15 @@ async def show_shared_files_page(update: Update, context: ContextTypes.DEFAULT_T
             return
 
         message_ids_str, file_caption = result
-        all_ids = [int(i) for i in message_ids_str.split(',')]
+        all_ids = sorted(set(int(i) for i in message_ids_str.split(',') if i.strip()))
         total_files = len(all_ids)
 
         if total_files == 0:
             await update.effective_message.reply_text("ℹ️ 这个分享里暂时没有文件。", protect_content=await is_content_protected())
             return
+
+        if record_visit:
+            await record_share_visit(share_id, update.effective_user, context)
 
         total_pages = (total_files + FILES_PER_PAGE - 1) // FILES_PER_PAGE
         send_all = await is_send_all_at_once()
@@ -707,34 +1242,50 @@ async def show_shared_files_page(update: Update, context: ContextTypes.DEFAULT_T
         await schedule_resource_deletion(context.bot, update.effective_chat.id,
                                          context.user_data['last_page_file_ids'], resource_ttl)
 
-        # 稍微延迟
-        await asyncio.sleep(0.5)
+        bot_username = context.bot_data.get("bot_username", "")
+        user_id = update.effective_user.id if update.effective_user else None
+        title, is_favorited, like_count = await get_share_panel_meta(share_id, user_id, file_caption)
+        pagination_rows = [] if send_all else create_pagination_keyboard(page, total_pages, "spage", share_id)
+        panel_text, panel_markup = build_resource_control_panel(
+            share_id=share_id,
+            title=title,
+            total_files=total_files,
+            bot_username=bot_username,
+            resource_ttl=resource_ttl,
+            is_favorited=is_favorited,
+            like_count=like_count,
+            pagination_rows=pagination_rows,
+            page=page,
+            total_pages=total_pages,
+            send_all=send_all,
+        )
 
-        keyboard = [] if send_all else create_pagination_keyboard(page, total_pages, "spage", share_id)
-        ad = await get_ad("file_view")
-        keyboard.extend(ad_button_rows(ad))
-        reply_markup = InlineKeyboardMarkup(keyboard) if keyboard else None
-        if send_all:
-            text = f"📂 共 {total_files} 个文件，已全部发送"
-        elif total_pages > 1:
-            text = f"📂 共 {total_files} 个文件 · 第 {page} / {total_pages} 页"
-        else:
-            text = f"📂 共 {total_files} 个文件"
-        if resource_ttl:
-            text += f"\n⏳ {RESOURCE_TTL_OPTIONS[resource_ttl]}后自动清理本次发送的消息"
-        if ad:
-            text += format_ad_html(ad, include_link=False)
-        
         new_panel = await context.bot.send_message(
             chat_id=update.effective_chat.id,
-            text=text,
-            reply_markup=reply_markup,
+            text=panel_text,
+            reply_markup=panel_markup,
             parse_mode="HTML",
-            disable_web_page_preview=True
-        , protect_content=await is_content_protected())
+            disable_web_page_preview=True,
+            protect_content=protected,
+        )
         context.user_data['last_control_panel_id'] = new_panel.message_id
         await schedule_resource_deletion(context.bot, new_panel.chat_id,
                                          [new_panel.message_id], resource_ttl)
+
+        # 资源和控制台发送完毕后，将广告作为独立新消息发送
+        ad = await get_ad("file_view")
+        if ad:
+            ad_text = format_ad_html(ad, include_link=False).strip()
+            ad_rows = ad_button_rows(ad)
+            if ad_text or ad_rows:
+                await context.bot.send_message(
+                    chat_id=update.effective_chat.id,
+                    text=ad_text or "📣 推荐",
+                    reply_markup=InlineKeyboardMarkup(ad_rows) if ad_rows else None,
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
+                    protect_content=protected,
+                )
 
     except Exception as e:
         logger.error(f"显示文件页错误 share_id={share_id}: {e}")
@@ -775,7 +1326,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         else:
             verification_message = None
         context.user_data.pop('pending_share_id', None)
-        await show_shared_files_page(update, context, share_id=target_share_id, page=1)
+        await show_shared_files_page(update, context, share_id=target_share_id, page=1, record_visit=True)
         if verification_message:
             try:
                 await verification_message.delete()
@@ -783,9 +1334,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 pass
     else:
         context.user_data['state'] = 'default'
-        keyboard = ReplyKeyboardMarkup([[KeyboardButton(text=UPLOAD_BUTTON_TEXT)]], resize_keyboard=True, one_time_keyboard=False)
+        keyboard = build_main_reply_keyboard(user.id)
         ad = await get_ad("home")
-        welcome_text = "👋 <b>欢迎使用文件分享机器人！</b>\n\n点击下方按钮上传文件或相册。\n使用 /help 查看更多指令。"
+        welcome_text = "👋 <b>欢迎使用资源分享机器人！</b>\n\n点击下方菜单浏览推荐、收藏或直接发送口令搜索。"
         await update.message.reply_text(
             welcome_text,
             reply_markup=keyboard,
@@ -793,13 +1344,18 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             disable_web_page_preview=True,
             protect_content=await is_content_protected(),
         )
+        await show_recommend_panel(update, context, tab="hot")
         if ad:
+            ad_text = format_ad_html(ad, include_link=False).strip()
             rows = ad_button_rows(ad)
-            await update.message.reply_text(
-                format_ad_html(ad, include_link=False).strip(), parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup(rows) if rows else None,
-                disable_web_page_preview=True, protect_content=await is_content_protected(),
-            )
+            if ad_text:
+                await update.message.reply_text(
+                    ad_text,
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup(rows) if rows else None,
+                    disable_web_page_preview=True,
+                    protect_content=await is_content_protected(),
+                )
 
 
 # --- /help 命令 ---
@@ -895,6 +1451,419 @@ async def my_files_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await show_my_files_page(update, context, page=1)
 
 
+# --- 实时数据流看板 ---
+def format_percent_change(current: int, previous: int) -> str:
+    if previous == 0:
+        return "0%" if current == 0 else "+100.0%"
+    pct = (current - previous) * 100.0 / previous
+    if pct == 0:
+        return "0%"
+    return f"+{pct:.1f}%" if pct > 0 else f"{pct:.1f}%"
+
+
+def format_trend_bars(daily_counts: List[Tuple[str, int]], unit: str, bar_width: int = 12) -> str:
+    if not daily_counts or all(count <= 0 for _, count in daily_counts):
+        return "暂无数据"
+    counts = [count for _, count in daily_counts]
+    max_val = max(counts)
+    peak_marked = False
+    lines = []
+    for label, count in daily_counts:
+        filled = round(count / max_val * bar_width) if max_val > 0 else 0
+        if count > 0 and filled == 0:
+            filled = 1
+        bar = "█" * filled + "░" * (bar_width - filled)
+        peak_mark = ""
+        if count == max_val and max_val > 0 and not peak_marked:
+            peak_mark = " 🔥"
+            peak_marked = True
+        lines.append(f"{label} {bar} {count}{unit}{peak_mark}")
+
+    avg = round(sum(counts) / len(counts))
+    if len(counts) >= 2:
+        prev_val, curr_val = counts[-2], counts[-1]
+        if curr_val > prev_val:
+            arrow = "⬆️"
+        elif curr_val < prev_val:
+            arrow = "⬇️"
+        else:
+            arrow = "➡️"
+        if prev_val == 0 and curr_val == 0:
+            delta_str = "0.0%"
+        elif prev_val == 0:
+            delta_str = "+100.0%"
+        else:
+            delta_pct = (curr_val - prev_val) * 100.0 / prev_val
+            delta_str = f"{delta_pct:+.1f}%" if delta_pct != 0 else "0.0%"
+    else:
+        arrow = "➡️"
+        delta_str = "0.0%"
+    lines.append("")
+    lines.append(f"均值 {avg}{unit} {arrow} {delta_str} 峰值 {max_val}{unit}")
+    return "\n".join(lines)
+
+
+def format_visitor_label(username: Optional[str], full_name: Optional[str], user_id: int) -> str:
+    if username:
+        return f"@{username}"
+    if full_name:
+        name = full_name.strip()
+        if len(name) > 16:
+            name = name[:15] + "…"
+        if name:
+            return name
+    return f"用户{user_id}"
+
+
+def _truncate_caption(caption: Optional[str], max_len: int = 20) -> str:
+    text = (caption or "未命名文件").strip().replace("\n", " ")
+    return text if len(text) <= max_len else text[: max_len - 1] + "…"
+
+
+def format_analytics_dashboard(snapshot: dict, live_enabled: bool = True) -> str:
+    now = snapshot["now"]
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=ANALYTICS_TZ)
+    else:
+        now = now.astimezone(ANALYTICS_TZ)
+    date_str = now.strftime("%Y-%m-%d")
+    time_str = now.strftime("%H:%M")
+    status_badge = "🟢 实时刷新中" if live_enabled else "⏸ 已暂停实时"
+
+    today_visits = int(snapshot.get("today_visits", 0))
+    yesterday_visits = int(snapshot.get("yesterday_visits", 0))
+    today_shares = int(snapshot.get("today_shares", 0))
+    last_week_shares = int(snapshot.get("last_week_shares", 0))
+    today_new_users = int(snapshot.get("today_new_users", 0))
+
+    visits_dod = format_percent_change(today_visits, yesterday_visits)
+    shares_wow = format_percent_change(today_shares, last_week_shares)
+    conv_pct = (today_new_users * 100.0 / today_visits) if today_visits > 0 else 0.0
+    conversion_rate = f"{conv_pct:.1f}%"
+
+    recent_visits = snapshot.get("recent_visits") or []
+    if recent_visits:
+        recent_lines = []
+        for visited_at, username, full_name, user_id, file_caption in recent_visits[:5]:
+            vt = visited_at.astimezone(ANALYTICS_TZ) if visited_at.tzinfo else visited_at.replace(tzinfo=ANALYTICS_TZ)
+            visitor = html.escape(format_visitor_label(username, full_name, user_id))
+            title = html.escape(_truncate_caption(file_caption))
+            recent_lines.append(f"• {vt:%H:%M:%S} {visitor} 访问「{title}」")
+        recent_section = "\n".join(recent_lines)
+    else:
+        recent_section = "📭 暂无最近访问记录"
+
+    top_shares = snapshot.get("top_shares_today") or []
+    if top_shares:
+        top_lines = []
+        for idx, (_share_id, file_caption, visit_count) in enumerate(top_shares[:5], 1):
+            title = html.escape(_truncate_caption(file_caption, 24))
+            top_lines.append(f"{idx}. {title} — <b>{visit_count}</b> 次")
+        hot_section = "\n".join(top_lines)
+    else:
+        hot_section = "📭 今日暂无访问记录\n💡 分享你的内容，让更多人看到"
+
+    visits_trend = format_trend_bars(snapshot.get("daily_visits_7d") or [], "次")
+    users_trend = format_trend_bars(snapshot.get("daily_total_users_7d") or [], "人")
+
+    return (
+        f"📅 <b>{date_str}</b> ⏰ <b>{time_str}</b>  {status_badge}\n\n"
+        f"🔥 <b>今日核心数据</b>\n\n"
+        f"📊 访问量      <b>{today_visits}</b> 次   日环比 {visits_dod}\n"
+        f"📦 新增分享    <b>{today_shares}</b> 个   周同比 {shares_wow}\n"
+        f"👥 今日截至{time_str}新增 <b>{today_new_users}</b> 人   转化率 {conversion_rate} ⭐\n\n"
+        f"⚡ <b>最近访问流水</b>\n\n"
+        f"{recent_section}\n\n"
+        f"🏆 <b>今日最热</b>\n\n"
+        f"{hot_section}\n\n"
+        f"📈 <b>7日访问趋势</b>\n\n"
+        f"{visits_trend}\n\n"
+        f"👥 <b>每日总用户趋势</b>\n\n"
+        f"{users_trend}\n\n"
+        f"<i>数据驱动的流量操盘系统 | 让每个访问都算数</i>"
+    )
+
+
+def build_analytics_keyboard(live_enabled: bool) -> InlineKeyboardMarkup:
+    toggle_label = "⏸ 暂停实时" if live_enabled else "▶️ 开启实时"
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🔄 立即刷新", callback_data="ad:stats_refresh"),
+            InlineKeyboardButton(toggle_label, callback_data="ad:stats_live_toggle"),
+        ],
+        [InlineKeyboardButton("‹ 返回管理面板", callback_data="ad:list")],
+    ])
+
+
+async def fetch_analytics_snapshot(now: Optional[datetime] = None) -> dict:
+    current_now = (now or datetime.now(ANALYTICS_TZ)).astimezone(ANALYTICS_TZ)
+    today_start = current_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    tomorrow_start = today_start + timedelta(days=1)
+    yesterday_start = today_start - timedelta(days=1)
+    last_week_start = today_start - timedelta(days=7)
+    last_week_end = last_week_start + timedelta(days=1)
+    trend_start = today_start - timedelta(days=6)
+
+    def _query():
+        if db_pool is None:
+            raise RuntimeError("数据库连接池尚未初始化。")
+        conn = None
+        try:
+            conn = db_pool.getconn()
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT COUNT(*) FROM share_visits WHERE visited_at >= %s AND visited_at < %s",
+                    (today_start, tomorrow_start),
+                )
+                today_visits = cursor.fetchone()[0]
+
+                cursor.execute(
+                    "SELECT COUNT(*) FROM share_visits WHERE visited_at >= %s AND visited_at < %s",
+                    (yesterday_start, today_start),
+                )
+                yesterday_visits = cursor.fetchone()[0]
+
+                cursor.execute(
+                    "SELECT COUNT(*) FROM files WHERE timestamp >= %s AND timestamp < %s",
+                    (today_start, tomorrow_start),
+                )
+                today_shares = cursor.fetchone()[0]
+
+                cursor.execute(
+                    "SELECT COUNT(*) FROM files WHERE timestamp >= %s AND timestamp < %s",
+                    (last_week_start, last_week_end),
+                )
+                last_week_shares = cursor.fetchone()[0]
+
+                cursor.execute(
+                    "SELECT COUNT(*) FROM bot_users WHERE first_seen >= %s AND first_seen < %s",
+                    (today_start, tomorrow_start),
+                )
+                today_new_users = cursor.fetchone()[0]
+
+                cursor.execute(
+                    """
+                    SELECT v.visited_at, v.username, v.full_name, v.user_id,
+                           (SELECT rk.keyword FROM resource_keywords rk WHERE rk.share_id = v.share_id ORDER BY rk.keyword LIMIT 1),
+                           f.file_caption,
+                           v.share_id
+                    FROM share_visits v
+                    LEFT JOIN files f ON f.share_id = v.share_id
+                    ORDER BY v.visited_at DESC
+                    LIMIT 5
+                    """
+                )
+                recent_visits = [
+                    (r[0], r[1], r[2], r[3], resolve_resource_title(r[4], r[5], r[6]))
+                    for r in cursor.fetchall()
+                ]
+
+                cursor.execute(
+                    """
+                    SELECT v.share_id,
+                           (SELECT rk.keyword FROM resource_keywords rk WHERE rk.share_id = v.share_id ORDER BY rk.keyword LIMIT 1),
+                           f.file_caption,
+                           COUNT(*) AS cnt
+                    FROM share_visits v
+                    LEFT JOIN files f ON f.share_id = v.share_id
+                    WHERE v.visited_at >= %s AND v.visited_at < %s
+                    GROUP BY v.share_id, f.file_caption
+                    ORDER BY cnt DESC, MAX(v.visited_at) DESC
+                    LIMIT 5
+                    """,
+                    (today_start, tomorrow_start),
+                )
+                top_shares_today = [
+                    (r[0], resolve_resource_title(r[1], r[2], r[0]), r[3])
+                    for r in cursor.fetchall()
+                ]
+
+                cursor.execute(
+                    """
+                    SELECT (visited_at AT TIME ZONE 'Asia/Shanghai')::date AS d, COUNT(*)
+                    FROM share_visits
+                    WHERE visited_at >= %s AND visited_at < %s
+                    GROUP BY d
+                    """,
+                    (trend_start, tomorrow_start),
+                )
+                visit_by_day = {row[0]: row[1] for row in cursor.fetchall()}
+
+                cursor.execute(
+                    "SELECT COUNT(*) FROM bot_users WHERE first_seen < %s",
+                    (trend_start,),
+                )
+                base_users = cursor.fetchone()[0]
+
+                cursor.execute(
+                    """
+                    SELECT (first_seen AT TIME ZONE 'Asia/Shanghai')::date AS d, COUNT(*)
+                    FROM bot_users
+                    WHERE first_seen >= %s AND first_seen < %s
+                    GROUP BY d
+                    """,
+                    (trend_start, tomorrow_start),
+                )
+                new_users_by_day = {row[0]: row[1] for row in cursor.fetchall()}
+
+            daily_visits_7d = []
+            daily_total_users_7d = []
+            running_users = base_users
+            for offset in range(7):
+                day_dt = trend_start + timedelta(days=offset)
+                day_date = day_dt.date()
+                label = day_dt.strftime("%m-%d")
+                daily_visits_7d.append((label, int(visit_by_day.get(day_date, 0))))
+                running_users += int(new_users_by_day.get(day_date, 0))
+                daily_total_users_7d.append((label, int(running_users)))
+
+            return {
+                "now": current_now,
+                "today_visits": int(today_visits),
+                "yesterday_visits": int(yesterday_visits),
+                "today_shares": int(today_shares),
+                "last_week_shares": int(last_week_shares),
+                "today_new_users": int(today_new_users),
+                "recent_visits": recent_visits,
+                "top_shares_today": top_shares_today,
+                "daily_visits_7d": daily_visits_7d,
+                "daily_total_users_7d": daily_total_users_7d,
+            }
+        finally:
+            if conn:
+                db_pool.putconn(conn)
+
+    return await asyncio.to_thread(_query)
+
+
+def schedule_live_dashboard_refresh(context: ContextTypes.DEFAULT_TYPE) -> None:
+    job_queue = getattr(context, "job_queue", None)
+    if job_queue is None:
+        return
+    if job_queue.get_jobs_by_name(LIVE_DASHBOARD_JOB_NAME):
+        return
+    job_queue.run_once(
+        refresh_live_analytics_dashboards,
+        when=LIVE_DASHBOARD_DEBOUNCE_SECONDS,
+        name=LIVE_DASHBOARD_JOB_NAME,
+    )
+
+
+async def record_share_visit(share_id: str, user, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not user or getattr(user, "is_bot", False):
+        return
+    try:
+        await execute_db(
+            "INSERT INTO share_visits (share_id, user_id, username, full_name) VALUES (%s, %s, %s, %s)",
+            (share_id, user.id, getattr(user, "username", None), getattr(user, "full_name", None)),
+            commit=True,
+        )
+        schedule_live_dashboard_refresh(context)
+    except Exception as e:
+        logger.warning("记录分享访问失败 share_id=%s: %s", share_id, e)
+
+
+async def refresh_live_analytics_dashboards(context: ContextTypes.DEFAULT_TYPE) -> None:
+    rows = await execute_db(
+        "SELECT chat_id, message_id FROM live_analytics_dashboards WHERE active = TRUE",
+        fetch_all=True,
+    )
+    if not rows:
+        return
+    snapshot = await fetch_analytics_snapshot()
+    text = format_analytics_dashboard(snapshot, live_enabled=True)
+    markup = build_analytics_keyboard(live_enabled=True)
+    cache = context.bot_data.setdefault("live_dashboard_cache", {})
+    for chat_id, message_id in rows:
+        key = (chat_id, message_id)
+        if cache.get(key) == text:
+            continue
+        try:
+            await context.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=markup,
+                disable_web_page_preview=True,
+            )
+            cache[key] = text
+        except RetryAfter:
+            return
+        except BadRequest as exc:
+            err = str(exc).lower()
+            if "message is not modified" in err:
+                cache[key] = text
+            elif any(s in err for s in ("message to edit not found", "message can't be edited", "chat not found")):
+                cache.pop(key, None)
+                await execute_db(
+                    "UPDATE live_analytics_dashboards SET active = FALSE, updated_at = NOW() WHERE chat_id = %s AND message_id = %s",
+                    (chat_id, message_id),
+                    commit=True,
+                )
+            else:
+                logger.warning("刷新实时数据看板失败 chat_id=%s message_id=%s: %s", chat_id, message_id, exc)
+        except Forbidden:
+            cache.pop(key, None)
+            await execute_db(
+                "UPDATE live_analytics_dashboards SET active = FALSE, updated_at = NOW() WHERE chat_id = %s AND message_id = %s",
+                (chat_id, message_id),
+                commit=True,
+            )
+        except NetworkError:
+            return
+
+
+async def show_analytics_dashboard(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    live_enabled: bool = True,
+) -> None:
+    snapshot = await fetch_analytics_snapshot()
+    text = format_analytics_dashboard(snapshot, live_enabled=live_enabled)
+    markup = build_analytics_keyboard(live_enabled=live_enabled)
+    cache = context.bot_data.setdefault("live_dashboard_cache", {})
+    if update.callback_query:
+        msg = update.callback_query.message
+        try:
+            await update.callback_query.edit_message_text(
+                text,
+                parse_mode="HTML",
+                reply_markup=markup,
+                disable_web_page_preview=True,
+            )
+        except BadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                raise
+        chat_id, message_id = msg.chat_id, msg.message_id
+    else:
+        sent = await update.effective_message.reply_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=markup,
+            disable_web_page_preview=True,
+            protect_content=await is_content_protected(),
+        )
+        chat_id, message_id = sent.chat_id, sent.message_id
+
+    await execute_db(
+        """
+        INSERT INTO live_analytics_dashboards (chat_id, message_id, active, updated_at)
+        VALUES (%s, %s, %s, NOW())
+        ON CONFLICT (chat_id) DO UPDATE SET
+            message_id = EXCLUDED.message_id,
+            active = EXCLUDED.active,
+            updated_at = NOW()
+        """,
+        (chat_id, message_id, live_enabled),
+        commit=True,
+    )
+    if live_enabled:
+        cache[(chat_id, message_id)] = text
+    else:
+        cache.pop((chat_id, message_id), None)
+
+
 # --- 广告管理（仅 ADMIN_IDS 中的用户可用） ---
 async def show_ads_panel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     rows = await execute_db(
@@ -905,7 +1874,7 @@ async def show_ads_panel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         slot: (enabled, ad_text, ad_text_html, button_url)
         for slot, enabled, ad_text, ad_text_html, button_url in rows
     }
-    keyboard = []
+    keyboard = [[InlineKeyboardButton("📊 实时数据看板", callback_data="ad:stats")]]
     for slot, display_name in AD_SLOTS.items():
         enabled, ad_text, ad_text_html, button_url = current.get(slot, (False, "", "", ""))
         has_content = bool(ad_text.strip() or ad_text_html.strip() or button_url.strip())
@@ -1188,7 +2157,38 @@ async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
         context.user_data.pop("ad_edit", None)
         context.user_data.pop("broadcast_state", None)
         context.user_data.pop("broadcast_draft", None)
+        if query.message:
+            await execute_db(
+                "UPDATE live_analytics_dashboards SET active = FALSE, updated_at = NOW() WHERE chat_id = %s AND message_id = %s",
+                (query.message.chat_id, query.message.message_id),
+                commit=True,
+            )
+            context.bot_data.get("live_dashboard_cache", {}).pop((query.message.chat_id, query.message.message_id), None)
         await show_ads_panel(update, context)
+    elif action == "stats":
+        if update.effective_chat.type != ChatType.PRIVATE:
+            return True
+        await show_analytics_dashboard(update, context, live_enabled=True)
+    elif action == "stats_refresh":
+        if update.effective_chat.type != ChatType.PRIVATE or not query.message:
+            return True
+        row = await execute_db(
+            "SELECT active FROM live_analytics_dashboards WHERE chat_id = %s AND message_id = %s",
+            (query.message.chat_id, query.message.message_id),
+            fetch_one=True,
+        )
+        live_enabled = bool(row[0]) if row else True
+        await show_analytics_dashboard(update, context, live_enabled=live_enabled)
+    elif action == "stats_live_toggle":
+        if update.effective_chat.type != ChatType.PRIVATE or not query.message:
+            return True
+        row = await execute_db(
+            "SELECT active FROM live_analytics_dashboards WHERE chat_id = %s AND message_id = %s",
+            (query.message.chat_id, query.message.message_id),
+            fetch_one=True,
+        )
+        new_live_enabled = not bool(row[0]) if row else False
+        await show_analytics_dashboard(update, context, live_enabled=new_live_enabled)
     elif action == "resource_ttl":
         if update.effective_chat.type != ChatType.PRIVATE:
             return True
@@ -1200,6 +2200,7 @@ async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
             "setting_value = EXCLUDED.setting_value, updated_by = EXCLUDED.updated_by, updated_at = NOW()",
             (RESOURCE_TTL_SETTING_KEY, slot, query.from_user.id), commit=True,
         )
+        invalidate_setting_cache(RESOURCE_TTL_SETTING_KEY)
         await show_ads_panel(update, context)
     elif action == "protection_toggle":
         if update.effective_chat.type != ChatType.PRIVATE:
@@ -1214,6 +2215,7 @@ async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
             (CONTENT_PROTECTION_SETTING_KEY, query.from_user.id),
             commit=True,
         )
+        invalidate_setting_cache(CONTENT_PROTECTION_SETTING_KEY)
         await show_ads_panel(update, context)
     elif action == "send_all_toggle":
         if update.effective_chat.type != ChatType.PRIVATE:
@@ -1228,6 +2230,7 @@ async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
             (SEND_ALL_AT_ONCE_SETTING_KEY, query.from_user.id),
             commit=True,
         )
+        invalidate_setting_cache(SEND_ALL_AT_ONCE_SETTING_KEY)
         await show_ads_panel(update, context)
     elif action == "membership_toggle":
         currently_enabled = await is_membership_required()
@@ -1246,6 +2249,7 @@ async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
             (new_value, query.from_user.id, MEMBERSHIP_SETTING_KEY),
             commit=True,
         )
+        invalidate_setting_cache(MEMBERSHIP_SETTING_KEY)
         await show_ads_panel(update, context)
     elif action == "broadcast":
         context.user_data.pop("ad_edit", None)
@@ -1321,6 +2325,7 @@ async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
             (query.from_user.id, slot),
             commit=True,
         )
+        invalidate_ad_cache(slot)
         await show_ad_slot_panel(update, context, slot)
     elif action == "clear":
         await execute_db(
@@ -1328,6 +2333,7 @@ async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
             (query.from_user.id, slot),
             commit=True,
         )
+        invalidate_ad_cache(slot)
         context.user_data.pop("ad_edit", None)
         await show_ad_slot_panel(update, context, slot)
     elif action in {"edit_text", "edit_url", "edit_button", "edit_buttons"}:
@@ -1379,6 +2385,7 @@ async def process_ad_admin_input(update: Update, context: ContextTypes.DEFAULT_T
             "UPDATE ad_slots SET buttons = %s::jsonb, updated_by = %s, updated_at = NOW() WHERE slot = %s",
             (json.dumps(rows, ensure_ascii=False), update.effective_user.id, slot), commit=True,
         )
+        invalidate_ad_cache(slot)
         context.user_data.pop("ad_edit", None)
         await update.message.reply_text("✅ 按钮布局已保存。", protect_content=await is_content_protected())
         await show_ad_slot_panel(update, context, slot)
@@ -1403,6 +2410,7 @@ async def process_ad_admin_input(update: Update, context: ContextTypes.DEFAULT_T
             (value, html_value, update.effective_user.id, slot),
             commit=True,
         )
+        invalidate_ad_cache(slot)
         context.user_data.pop("ad_edit", None)
         await update.message.reply_text("✅ 已保存，并保留原消息中的文字格式与超链接。", protect_content=await is_content_protected())
         await show_ad_slot_panel(update, context, slot)
@@ -1427,6 +2435,7 @@ async def process_ad_admin_input(update: Update, context: ContextTypes.DEFAULT_T
         commit=True,
     )
     context.user_data.pop("ad_edit", None)
+    invalidate_ad_cache(slot)
     await update.message.reply_text("✅ 已保存。", protect_content=await is_content_protected())
     await show_ad_slot_panel(update, context, slot)
     return True
@@ -1457,6 +2466,95 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         await handle_ad_callback(update, context, parts)
         return
 
+    if parts[0] in ("fav", "like") and len(parts) >= 2:
+        share_id = parts[1]
+        user_id = query.from_user.id
+        file_row = await execute_db(
+            "SELECT message_id, file_caption FROM files WHERE share_id = %s",
+            (share_id,),
+            fetch_one=True,
+        )
+        if not file_row:
+            try:
+                await query.answer("该资源已不存在。", show_alert=True)
+            except BadRequest:
+                pass
+            return
+        message_ids_str, file_caption = file_row
+        total_files = len([i for i in message_ids_str.split(",") if i.strip()])
+        if parts[0] == "fav":
+            existing = await execute_db(
+                "SELECT 1 FROM user_favorites WHERE user_id = %s AND share_id = %s",
+                (user_id, share_id),
+                fetch_one=True,
+            )
+            if existing:
+                await execute_db(
+                    "DELETE FROM user_favorites WHERE user_id = %s AND share_id = %s",
+                    (user_id, share_id),
+                    commit=True,
+                )
+                toast = "已取消收藏"
+            else:
+                await execute_db(
+                    "INSERT INTO user_favorites (user_id, share_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                    (user_id, share_id),
+                    commit=True,
+                )
+                toast = "⭐ 已加入收藏"
+        else:
+            existing = await execute_db(
+                "SELECT 1 FROM share_likes WHERE user_id = %s AND share_id = %s",
+                (user_id, share_id),
+                fetch_one=True,
+            )
+            if existing:
+                await execute_db(
+                    "DELETE FROM share_likes WHERE user_id = %s AND share_id = %s",
+                    (user_id, share_id),
+                    commit=True,
+                )
+                toast = "已取消点赞"
+            else:
+                await execute_db(
+                    "INSERT INTO share_likes (user_id, share_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                    (user_id, share_id),
+                    commit=True,
+                )
+                toast = "❤️ 点赞成功"
+        try:
+            await query.answer(toast)
+        except BadRequest:
+            pass
+        title, is_favorited, like_count = await get_share_panel_meta(share_id, user_id, file_caption)
+        resource_ttl = await get_resource_ttl()
+        send_all = await is_send_all_at_once()
+        total_pages = max(1, (total_files + FILES_PER_PAGE - 1) // FILES_PER_PAGE)
+        pagination_rows = [] if send_all else create_pagination_keyboard(1, total_pages, "spage", share_id)
+        panel_text, panel_markup = build_resource_control_panel(
+            share_id=share_id,
+            title=title,
+            total_files=total_files,
+            bot_username=context.bot_data.get("bot_username", ""),
+            resource_ttl=resource_ttl,
+            is_favorited=is_favorited,
+            like_count=like_count,
+            pagination_rows=pagination_rows,
+            page=1,
+            total_pages=total_pages,
+            send_all=send_all,
+        )
+        try:
+            await query.edit_message_text(
+                panel_text,
+                parse_mode="HTML",
+                reply_markup=panel_markup,
+                disable_web_page_preview=True,
+            )
+        except BadRequest:
+            pass
+        return
+
     # ★ 修复：捕获 Query is too old 错误
     try:
         await query.answer()
@@ -1469,6 +2567,36 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         logger.error(f"Callback unexpected error: {e}")
 
     action = parts[0]
+
+    if action == "close_panel":
+        last_page_ids = context.user_data.pop('last_page_file_ids', [])
+        if last_page_ids:
+            try:
+                await context.bot.delete_messages(chat_id=query.message.chat_id, message_ids=last_page_ids)
+            except Exception:
+                pass
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+        return
+    if action == "rec":
+        tab = parts[1] if len(parts) > 1 else "hot"
+        if tab == "random":
+            random_share_id = await fetch_random_share_id()
+            if not random_share_id:
+                await query.message.reply_text("📭 暂无可随机查看的资源。", protect_content=await is_content_protected())
+                return
+            await show_shared_files_page(update, context, share_id=random_share_id, page=1, record_visit=True)
+            return
+        await show_recommend_panel(update, context, tab=tab)
+        return
+    if action == "favpage" and len(parts) >= 2:
+        await show_favorites_panel(update, context, page=int(parts[1]))
+        return
+    if action == "histpage" and len(parts) >= 2:
+        await show_history_panel(update, context, page=int(parts[1]))
+        return
     
     # 清理旧消息
     if action == "spage":
@@ -1560,29 +2688,45 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     keyboard = ReplyKeyboardMarkup([[KeyboardButton(text=FINISH_UPLOAD_BUTTON_TEXT)]], resize_keyboard=True, one_time_keyboard=False)
     await update.message.reply_text("好的，请发送文件或相册。\n发送完毕后，点击“完成上传”生成链接。", reply_markup=keyboard, protect_content=await is_content_protected())
 
+async def _send_upload_log(bot, log_msg: str) -> None:
+    try:
+        await bot.send_message(
+            chat_id=PRIVATE_CHANNEL_ID,
+            text=log_msg,
+            parse_mode="MarkdownV2",
+            disable_web_page_preview=True,
+        )
+    except Exception as exc:
+        logger.warning("发送上传日志失败: %s", exc)
+
+
 async def finish_upload_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_user: return
     if update.effective_chat.type != ChatType.PRIVATE: return
-    
-    # 等待后台处理
+
+    protected = await is_content_protected()
+    # 等待后台批处理完成（0.1s 步长，超过 0.5s 才发提示）
+    wait_msg = None
     wait_count = 0
     if context.user_data.get('is_processing'):
-        wait_msg = await update.message.reply_text("⏳ 正在处理接收到的文件，请稍候...", protect_content=await is_content_protected())
-        while context.user_data.get('is_processing') and wait_count < 20:
-            await asyncio.sleep(0.5)
+        while context.user_data.get('is_processing') and wait_count < 100:
+            if wait_count == 5 and wait_msg is None:
+                wait_msg = await update.message.reply_text("⏳ 正在处理接收到的文件，请稍候...", protect_content=protected)
+            await asyncio.sleep(0.1)
             wait_count += 1
-        try: await wait_msg.delete()
-        except: pass
+        if wait_msg is not None:
+            try: await wait_msg.delete()
+            except: pass
         if context.user_data.get('is_processing'):
-            await update.message.reply_text("文件仍在处理中，请稍等几秒后再次点击“完成上传”。", protect_content=await is_content_protected())
+            await update.message.reply_text("文件仍在处理中，请稍等几秒后再次点击“完成上传”。", protect_content=protected)
             return
-    
-    processing_message = await update.message.reply_text("🔄 正在生成分享链接...", protect_content=await is_content_protected())
+
     user = update.effective_user
     user_id = user.id
-    
-    session_message_ids = context.user_data.pop('session_message_ids', [])
-    total_files = context.user_data.pop('session_file_count', 0)
+
+    session_message_ids = sorted(set(context.user_data.pop('session_message_ids', [])))
+    total_files = len(session_message_ids)
+    context.user_data.pop('session_file_count', 0)
     context.user_data['is_processing'] = False
 
     if session_message_ids:
@@ -1591,16 +2735,16 @@ async def finish_upload_handler(update: Update, context: ContextTypes.DEFAULT_TY
             bot_username = context.bot_data.get('bot_username')
             final_link = f"https://t.me/{bot_username}?start={share_id}"
             ids_str = ",".join(map(str, session_message_ids))
-            caption = f"批量上传 (共 {total_files} 个文件)"
+            caption = f"资源 {share_id[:6]}"
             file_type = "合集"
-            
-            # ★ 改为异步 DB 插入
+
             await execute_db(
                 "INSERT INTO files (share_id, message_id, uploader_id, file_caption, file_type) VALUES (%s, %s, %s, %s, %s)",
                 (share_id, ids_str, user_id, caption, file_type),
                 commit=True
             )
-            
+            schedule_live_dashboard_refresh(context)
+
             ad = await get_ad("upload_done")
             user_message = (
                 f"🎉 <b>上传完成</b>\n\n"
@@ -1608,28 +2752,30 @@ async def finish_upload_handler(update: Update, context: ContextTypes.DEFAULT_TY
                 f"🔗 <b>分享链接</b>\n<code>{html.escape(final_link)}</code>"
                 f"{format_ad_html(ad, include_link=False)}"
             )
-            await processing_message.edit_text(
+            await update.message.reply_text(
                 text=user_message + "\n\n🔑 想让群友用关键词领取？点下方按钮设置。",
-                parse_mode="HTML", disable_web_page_preview=True,
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔑 设置关键词", callback_data=f"keyword:{share_id}")]] + ad_button_rows(ad))
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔑 设置关键词", callback_data=f"keyword:{share_id}")]] + ad_button_rows(ad)),
+                protect_content=protected,
             )
-            
-            # 日志
+
+            # 私有频道日志后台异步发送，不阻塞用户
             escaped_link = escape_markdown_v2(final_link)
             escaped_name = escape_markdown_v2(user.full_name)
             log_msg = f"*New Upload*\nUser: {escaped_name}\nFiles: {total_files}\nLink: {escaped_link}"
-            await context.bot.send_message(chat_id=PRIVATE_CHANNEL_ID, text=log_msg, parse_mode="MarkdownV2", disable_web_page_preview=True)
-            
+            asyncio.create_task(_send_upload_log(context.bot, log_msg))
+
         except Exception as e:
             logger.error(f"生成链接失败: {e}")
-            await processing_message.edit_text(text="❌ 生成链接时发生错误，请稍后再试。")
+            await update.message.reply_text(text="❌ 生成链接时发生错误，请稍后再试。", protect_content=protected)
     else:
-        await processing_message.edit_text(text="⚠️ 本次没有上传文件。")
-        
+        await update.message.reply_text(text="⚠️ 本次没有上传文件。", protect_content=protected)
+
     context.user_data.clear()
     context.user_data['state'] = 'default'
-    keyboard = ReplyKeyboardMarkup([[KeyboardButton(text=UPLOAD_BUTTON_TEXT)]], resize_keyboard=True, one_time_keyboard=False)
-    await update.message.reply_text("会话结束。再次点击按钮开始新上传。", reply_markup=keyboard, protect_content=await is_content_protected())
+    keyboard = build_main_reply_keyboard(user_id)
+    await update.message.reply_text("会话结束，发送 1 可再次上传。", reply_markup=keyboard, protect_content=protected)
 
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_user: return
@@ -1638,26 +2784,35 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
     context.user_data.clear()
     context.user_data['state'] = 'default'
-    keyboard = ReplyKeyboardMarkup([[KeyboardButton(text=UPLOAD_BUTTON_TEXT)]], resize_keyboard=True, one_time_keyboard=False)
+    keyboard = build_main_reply_keyboard(update.effective_user.id)
     await update.message.reply_text("✅ 已取消当前上传。", reply_markup=keyboard, protect_content=await is_content_protected())
 
 async def process_and_collect_files_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     job = context.job
     user_id, chat_id, message_ids = job.data
+    batch_key = job.name
+    if batch_key and batch_key in context.bot_data:
+        batch_data = context.bot_data.pop(batch_key, {})
+        if batch_data.get('message_ids'):
+            message_ids = batch_data['message_ids']
     try:
-        forwarded = await context.bot.forward_messages(PRIVATE_CHANNEL_ID, chat_id, message_ids)
-        forwarded_ids = [msg.message_id for msg in forwarded]
-        
+        ordered_ids = sorted(set(message_ids))
+        forwarded_ids = []
+        for idx in range(0, len(ordered_ids), 100):
+            chunk = ordered_ids[idx:idx + 100]
+            forwarded = await context.bot.forward_messages(PRIVATE_CHANNEL_ID, chat_id, chunk)
+            forwarded_ids.extend(msg.message_id for msg in forwarded)
+
         if user_id not in context.application.user_data:
             context.application.user_data[user_id] = {}
-        
+
         user_data = context.application.user_data[user_id]
         if 'session_message_ids' not in user_data: user_data['session_message_ids'] = []
         if 'session_file_count' not in user_data: user_data['session_file_count'] = 0
-            
+
         user_data['session_message_ids'].extend(forwarded_ids)
         user_data['session_file_count'] += len(forwarded_ids)
-        
+
     except Exception as e:
         logger.error(f"处理文件Job失败: {e}")
     finally:
@@ -1666,49 +2821,46 @@ async def process_and_collect_files_job(context: ContextTypes.DEFAULT_TYPE) -> N
             pending_jobs = max(0, user_data.get('pending_file_jobs', 1) - 1)
             user_data['pending_file_jobs'] = pending_jobs
             user_data['is_processing'] = pending_jobs > 0
-        media_group_id = job.name
-        if media_group_id and media_group_id in context.bot_data: 
-            del context.bot_data[media_group_id]
 
 @require_group_membership
 async def file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat.type != ChatType.PRIVATE: return
     if context.user_data.get('state') != 'awaiting_file':
-        await update.message.reply_text("请先点击 '📤 上传文件' 按钮。", protect_content=await is_content_protected())
+        await update.message.reply_text("请先发送 1 开启上传模式。", protect_content=await is_content_protected())
         return
-    
+
     user = update.effective_user
-    context.user_data['is_processing'] = True 
-    
-    media_group_id = update.message.media_group_id
-    if media_group_id:
-        job_name = str(media_group_id)
-        group_context = context.bot_data.setdefault(job_name, {})
-        is_first_in_group = not group_context.get('message_ids')
-        group_context.setdefault('message_ids', []).append(update.message.message_id)
-        if is_first_in_group:
-            context.user_data['pending_file_jobs'] = context.user_data.get('pending_file_jobs', 0) + 1
-            try: await update.message.reply_text("收到相册，正在处理... 全部发完请点完成。", do_quote=True, protect_content=await is_content_protected())
-            except: pass
-        
-        for job in context.job_queue.get_jobs_by_name(job_name): 
-            job.schedule_removal()
-        
-        context.job_queue.run_once(
-            process_and_collect_files_job, 
-            1.5, 
-            data=[user.id, update.effective_chat.id, group_context['message_ids']], 
-            name=job_name
-        )
-    else: 
+    context.user_data['is_processing'] = True
+
+    job_name = f"upload_batch:{user.id}"
+    batch_context = context.bot_data.setdefault(job_name, {})
+    is_new_batch = not batch_context.get('message_ids')
+    batch_context.setdefault('message_ids', []).append(update.message.message_id)
+    if is_new_batch:
         context.user_data['pending_file_jobs'] = context.user_data.get('pending_file_jobs', 0) + 1
-        try: await update.message.reply_text("收到文件...", do_quote=True, protect_content=await is_content_protected())
-        except: pass
-        context.job_queue.run_once(
-            process_and_collect_files_job, 
-            0, 
-            data=[user.id, update.effective_chat.id, [update.message.id]]
-        )
+
+    now = time.monotonic()
+    last_ack = context.user_data.get('last_upload_ack', 0.0)
+    if now - last_ack >= 3.0:
+        context.user_data['last_upload_ack'] = now
+        try:
+            await update.message.reply_text(
+                "📥 已收到文件，继续发送或点击「✅ 完成上传」。",
+                do_quote=True,
+                protect_content=await is_content_protected(),
+            )
+        except Exception:
+            pass
+
+    for job in context.job_queue.get_jobs_by_name(job_name):
+        job.schedule_removal()
+
+    context.job_queue.run_once(
+        process_and_collect_files_job,
+        0.5,
+        data=[user.id, update.effective_chat.id, batch_context['message_ids']],
+        name=job_name,
+    )
 
 def normalize_keyword(value: str) -> str:
     return unicodedata.normalize("NFKC", value).strip().casefold()
@@ -1737,6 +2889,8 @@ async def replace_resource_keywords(share_id, user_id, keywords):
                     cursor.execute("DELETE FROM resource_keywords WHERE share_id = %s", (share_id,))
                     for keyword in keywords:
                         cursor.execute("INSERT INTO resource_keywords (keyword, share_id) VALUES (%s, %s)", (keyword, share_id))
+                    new_caption = keywords[0] if keywords else f"资源 {share_id[:6]}"
+                    cursor.execute("UPDATE files SET file_caption = %s WHERE share_id = %s", (new_caption, share_id))
             return True
         finally:
             db_pool.putconn(conn)
@@ -1839,7 +2993,26 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     if await process_ad_admin_input(update, context):
         return
     bot_username = context.bot_data.get('bot_username', '')
-    user_text = update.message.text
+    user_text = update.message.text.strip()
+    if user_text == "1" and context.user_data.get('state') != 'awaiting_file':
+        await button_handler(update, context)
+        return
+    if user_text in (MENU_RECOMMEND_TEXT, "推荐"):
+        await show_recommend_panel(update, context, tab="hot")
+        return
+    if user_text in (MENU_SEARCH_TEXT, "搜索"):
+        await update.message.reply_text(
+            "🔍 <b>搜索资源</b>\n\n请直接发送口令或关键词进行搜索~",
+            parse_mode="HTML",
+            protect_content=await is_content_protected(),
+        )
+        return
+    if user_text in (MENU_FAVORITES_TEXT, "收藏"):
+        await show_favorites_panel(update, context, page=1)
+        return
+    if user_text in (MENU_HISTORY_TEXT, "看过"):
+        await show_history_panel(update, context, page=1)
+        return
     pattern = re.compile(rf"https?://t\.me/{bot_username}\?start=([A-Za-z0-9_-]+)")
     match = pattern.match(user_text)
     if match:
@@ -1848,7 +3021,7 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     elif context.user_data.get('state') == 'awaiting_file':
         await update.message.reply_text("请发送文件，或者点击“完成上传”。", protect_content=await is_content_protected())
     else:
-        await update.message.reply_text("请点击 '📤 上传文件' 按钮开始。", protect_content=await is_content_protected())
+        await show_search_results(update, context, user_text)
 
 # --- ★★★ 必须添加：初始化后回调 ★★★ ---
 async def post_init(application: Application) -> None:
@@ -1856,6 +3029,8 @@ async def post_init(application: Application) -> None:
     application.bot_data['bot_username'] = bot_info.username
     application.job_queue.run_repeating(delete_expired_links, interval=5, first=1,
                                         name="delete_expired_resource_links")
+    application.job_queue.run_repeating(refresh_live_analytics_dashboards, interval=LIVE_DASHBOARD_POLL_SECONDS,
+                                        first=LIVE_DASHBOARD_POLL_SECONDS, name=LIVE_DASHBOARD_PERIODIC_JOB_NAME)
     logger.info(f"机器人 {bot_info.username} 已成功初始化。")
 
 
@@ -1876,23 +3051,33 @@ def main() -> None:
     if not ADMIN_IDS:
         logger.warning("未设置 ADMIN_IDS，广告管理面板将无人可以访问。")
 
-    # 2. ★ 优化网络请求 (去除报错参数，强制 HTTP 1.1)
+    # 2. ★ 优化网络请求与高并发连接池（业务请求与 getUpdates 长轮询分离，防止互相阻塞）
     trequest = HTTPXRequest(
-        connection_pool_size=20,
-        read_timeout=60.0,
-        write_timeout=60.0,
-        connect_timeout=30.0,
-        pool_timeout=30.0,
-        http_version="1.1", 
+        connection_pool_size=HTTP_CONNECTION_POOL_SIZE,
+        read_timeout=20.0,
+        write_timeout=20.0,
+        connect_timeout=10.0,
+        pool_timeout=15.0,
+        http_version="1.1",
+    )
+    get_updates_request = HTTPXRequest(
+        connection_pool_size=4,
+        read_timeout=35.0,
+        write_timeout=20.0,
+        connect_timeout=10.0,
+        pool_timeout=15.0,
+        http_version="1.1",
     )
 
-    # 3. 构建应用
+    # 3. 构建应用（开启高并发更新处理，彻底消除单用户阻塞全局队列）
     builder = (
         Application.builder()
         .token(BOT_TOKEN)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .request(trequest)
+        .get_updates_request(get_updates_request)
+        .concurrent_updates(BOT_CONCURRENT_UPDATES)
     )
     
     if PROXY_URL:
@@ -1908,6 +3093,7 @@ def main() -> None:
         group=-1,
     )
     application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("upload", button_handler))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("cancel", cancel_command))
     application.add_handler(CommandHandler("myfiles", my_files_command))

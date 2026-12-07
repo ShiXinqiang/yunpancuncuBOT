@@ -33,7 +33,7 @@ class AdvertisementTests(unittest.TestCase):
 
     def test_link_only_ad_is_rendered(self):
         rendered = bot.format_ad_html(("", "立即查看", "https://example.com", True))
-        self.assertIn("广告", rendered)
+        self.assertNotIn("广告", rendered)
         self.assertIn("立即查看", rendered)
         self.assertIn("https://example.com", rendered)
 
