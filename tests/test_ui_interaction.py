@@ -24,7 +24,7 @@ class MainReplyKeyboardTests(unittest.TestCase):
         all_labels = [btn.text for row in markup.keyboard for btn in row]
         self.assertNotIn(bot.UPLOAD_BUTTON_TEXT, all_labels)
 
-    def test_sending_1_in_private_chat_triggers_upload(self):
+    def test_sending_1_in_private_chat_triggers_upload_only_for_admin(self):
         import asyncio
         update = SimpleNamespace(
             effective_chat=SimpleNamespace(type=bot.ChatType.PRIVATE),
@@ -33,11 +33,23 @@ class MainReplyKeyboardTests(unittest.TestCase):
         )
         context = SimpleNamespace(user_data={}, bot_data={"bot_username": "testbot"})
         with (
+            patch.object(bot, "is_admin", return_value=True),
             patch.object(bot, "process_ad_admin_input", AsyncMock(return_value=False)),
             patch.object(bot, "button_handler", AsyncMock()) as upload_fn,
         ):
             asyncio.run(bot.text_message_handler(update, context))
         upload_fn.assert_awaited_once_with(update, context)
+
+        # Non-admin sending "1" must NOT trigger upload, falls through to search
+        with (
+            patch.object(bot, "is_admin", return_value=False),
+            patch.object(bot, "process_ad_admin_input", AsyncMock(return_value=False)),
+            patch.object(bot, "button_handler", AsyncMock()) as upload_fn,
+            patch.object(bot, "show_search_results", AsyncMock()) as search_fn,
+        ):
+            asyncio.run(bot.text_message_handler(update, context))
+        upload_fn.assert_not_awaited()
+        search_fn.assert_awaited_once_with(update, context, "1")
 
 
 class ResourceControlPanelTests(unittest.TestCase):

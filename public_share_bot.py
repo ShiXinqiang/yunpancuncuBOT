@@ -122,6 +122,7 @@ def parse_admin_ids(raw_value: str) -> set[int]:
 
 
 ADMIN_IDS = parse_admin_ids(ADMIN_IDS_RAW)
+DYNAMIC_ADMIN_IDS: set[int] = set()
 
 # --- 适配数据库 SSL 连接 ---
 if DATABASE_URL and 'sslmode' not in DATABASE_URL and 'localhost' not in DATABASE_URL:
@@ -358,6 +359,16 @@ def setup_database():
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_share_likes_share ON share_likes(share_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_bot_users_first_seen ON bot_users(first_seen)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_timestamp ON files(timestamp DESC)")
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS admin_whitelist (
+                user_id BIGINT PRIMARY KEY,
+                added_by BIGINT,
+                added_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        cursor.execute("SELECT user_id FROM admin_whitelist")
+        DYNAMIC_ADMIN_IDS.clear()
+        DYNAMIC_ADMIN_IDS.update(int(row[0]) for row in cursor.fetchall())
         conn.commit()
         cursor.close()
         logger.info("数据库表结构检查完毕。")
@@ -370,7 +381,7 @@ def setup_database():
 
 
 def is_admin(user_id: Optional[int]) -> bool:
-    return bool(user_id and user_id in ADMIN_IDS)
+    return bool(user_id and (user_id in ADMIN_IDS or user_id in DYNAMIC_ADMIN_IDS))
 
 
 def is_valid_ad_url(value: str) -> bool:
@@ -1911,6 +1922,10 @@ async def show_ads_panel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     keyboard.append([InlineKeyboardButton(
         f"📤 一次发全部文件：{send_all_status}", callback_data="ad:send_all_toggle"
     )])
+    total_admins = len(ADMIN_IDS | DYNAMIC_ADMIN_IDS)
+    keyboard.append([InlineKeyboardButton(
+        f"👑 管理员白名单（{total_admins} 人）", callback_data="ad:admins"
+    )])
     text = (
         "📣 <b>广告位管理</b>\n\n"
         "选择广告位进行编辑。🟢 表示已启用；没有广告文案时，即使启用也不会展示。\n\n"
@@ -1926,6 +1941,51 @@ async def show_ads_panel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         "开启后，用户点一次资源链接就直接收到全部文件，不用再点下一页；"
         "文件超过 100 个时自动分批发送。关闭后恢复每页 10 个文件的分页浏览。"
     )
+    markup = InlineKeyboardMarkup(keyboard)
+    if update.callback_query:
+        await update.callback_query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+    else:
+        await update.effective_message.reply_text(text, parse_mode="HTML", reply_markup=markup, protect_content=await is_content_protected())
+
+
+async def show_admin_whitelist_panel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    rows = await execute_db(
+        """
+        SELECT aw.user_id, bu.username, bu.full_name
+        FROM admin_whitelist aw
+        LEFT JOIN bot_users bu ON bu.user_id = aw.user_id
+        ORDER BY aw.added_at DESC
+        """,
+        fetch_all=True,
+    )
+    dynamic_rows = rows or []
+    env_list = "\n".join(f"• <code>{uid}</code>（环境固定）" for uid in sorted(ADMIN_IDS)) or "<i>无</i>"
+    if dynamic_rows:
+        dyn_lines = []
+        for uid, username, full_name in dynamic_rows:
+            label = format_visitor_label(username, full_name, uid) if (username or full_name) else ""
+            suffix = f" ({html.escape(label)})" if label else ""
+            dyn_lines.append(f"• <code>{uid}</code>{suffix}")
+        dyn_list = "\n".join(dyn_lines)
+    else:
+        dyn_list = "<i>暂无动态添加的管理员</i>"
+
+    text = (
+        "👑 <b>管理员白名单管理</b>\n\n"
+        "白名单内的用户拥有 <code>/ads</code> 管理权限以及发送 <code>1</code> 上传资源的权限。\n\n"
+        f"<b>固定管理员（不可移除）</b>\n{env_list}\n\n"
+        f"<b>白名单管理员（共 {len(dynamic_rows)} 人）</b>\n{dyn_list}"
+    )
+    keyboard = [[InlineKeyboardButton("➕ 添加管理员 ID", callback_data="ad:admin_add")]]
+    for uid, username, full_name in dynamic_rows:
+        if uid in ADMIN_IDS:
+            continue
+        short_label = f" ({format_visitor_label(username, full_name, uid)})" if (username or full_name) else ""
+        keyboard.append([InlineKeyboardButton(
+            f"🗑 移除 {uid}{short_label}",
+            callback_data=f"ad:admin_del:{uid}",
+        )])
+    keyboard.append([InlineKeyboardButton("‹ 返回管理面板", callback_data="ad:list")])
     markup = InlineKeyboardMarkup(keyboard)
     if update.callback_query:
         await update.callback_query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
@@ -1995,7 +2055,7 @@ async def id_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 async def capture_broadcast_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """捕获管理员的广播原稿，并阻止它继续进入普通上传/文字处理器。"""
-    if context.user_data.get("broadcast_state") != "awaiting_message":
+    if not context.user_data or context.user_data.get("broadcast_state") != "awaiting_message":
         return
     if not is_admin(update.effective_user.id if update.effective_user else None):
         context.user_data.pop("broadcast_state", None)
@@ -2189,6 +2249,35 @@ async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
         )
         new_live_enabled = not bool(row[0]) if row else False
         await show_analytics_dashboard(update, context, live_enabled=new_live_enabled)
+    elif action == "admins":
+        if update.effective_chat.type != ChatType.PRIVATE:
+            return True
+        context.user_data.pop("ad_edit", None)
+        await show_admin_whitelist_panel(update, context)
+    elif action == "admin_add":
+        if update.effective_chat.type != ChatType.PRIVATE:
+            return True
+        context.user_data["ad_edit"] = {"slot": "__admin__", "field": "admin_add"}
+        await query.message.reply_text(
+            "👑 <b>请发送要添加到管理员白名单的 Telegram 用户 ID</b>\n\n"
+            "支持一次添加多个 ID，用英文逗号、空格或换行分隔。\n"
+            "对方可向机器人发送 /id 查看自己的数字 ID。\n\n"
+            "发送 /adcancel 可取消。",
+            parse_mode="HTML",
+            protect_content=await is_content_protected(),
+        )
+    elif action == "admin_del":
+        if update.effective_chat.type != ChatType.PRIVATE:
+            return True
+        if not slot.isdigit():
+            return True
+        target_uid = int(slot)
+        if target_uid in ADMIN_IDS:
+            await query.message.reply_text("⚠️ 该 ID 为环境固定管理员，无法在此移除。", protect_content=await is_content_protected())
+            return True
+        await execute_db("DELETE FROM admin_whitelist WHERE user_id = %s", (target_uid,), commit=True)
+        DYNAMIC_ADMIN_IDS.discard(target_uid)
+        await show_admin_whitelist_panel(update, context)
     elif action == "resource_ttl":
         if update.effective_chat.type != ChatType.PRIVATE:
             return True
@@ -2367,6 +2456,30 @@ async def process_ad_admin_input(update: Update, context: ContextTypes.DEFAULT_T
         return False
     value = update.message.text.strip()
     slot, field = edit["slot"], edit["field"]
+    if field == "admin_add":
+        raw_tokens = [tok.strip() for tok in re.split(r"[\s,，]+", value) if tok.strip()]
+        if not raw_tokens or not all(tok.isdigit() and int(tok) > 0 for tok in raw_tokens):
+            await update.message.reply_text(
+                "❌ 请输入有效的数字 Telegram 用户 ID（多个用逗号或空格分隔），或发送 /adcancel 取消。",
+                protect_content=await is_content_protected(),
+            )
+            return True
+        added_ids = sorted({int(tok) for tok in raw_tokens})
+        for uid in added_ids:
+            await execute_db(
+                "INSERT INTO admin_whitelist (user_id, added_by) VALUES (%s, %s) ON CONFLICT (user_id) DO NOTHING",
+                (uid, update.effective_user.id),
+                commit=True,
+            )
+            DYNAMIC_ADMIN_IDS.add(uid)
+        context.user_data.pop("ad_edit", None)
+        id_str = "、".join(str(uid) for uid in added_ids)
+        await update.message.reply_text(
+            f"✅ 已添加到管理员白名单：{id_str}",
+            protect_content=await is_content_protected(),
+        )
+        await show_admin_whitelist_panel(update, context)
+        return True
     if field == "buttons":
         try:
             rows = parse_ad_buttons(value)
@@ -2681,6 +2794,9 @@ def escape_markdown_v2(text: str) -> str:
 @require_group_membership
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat.type != ChatType.PRIVATE: return
+    if not is_admin(update.effective_user.id if update.effective_user else None):
+        await update.message.reply_text("🚫 仅管理员支持上传文件。", protect_content=await is_content_protected())
+        return
     context.user_data.clear()
     context.user_data['state'] = 'awaiting_file'
     context.user_data['session_message_ids'] = []
@@ -2703,13 +2819,15 @@ async def _send_upload_log(bot, log_msg: str) -> None:
 async def finish_upload_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_user: return
     if update.effective_chat.type != ChatType.PRIVATE: return
+    if not is_admin(update.effective_user.id):
+        return
 
     protected = await is_content_protected()
     # 等待后台批处理完成（0.1s 步长，超过 0.5s 才发提示）
     wait_msg = None
     wait_count = 0
     if context.user_data.get('is_processing'):
-        while context.user_data.get('is_processing') and wait_count < 100:
+        while context.user_data.get('is_processing') and wait_count < 300:
             if wait_count == 5 and wait_msg is None:
                 wait_msg = await update.message.reply_text("⏳ 正在处理接收到的文件，请稍候...", protect_content=protected)
             await asyncio.sleep(0.1)
@@ -2795,27 +2913,34 @@ async def process_and_collect_files_job(context: ContextTypes.DEFAULT_TYPE) -> N
         batch_data = context.bot_data.pop(batch_key, {})
         if batch_data.get('message_ids'):
             message_ids = batch_data['message_ids']
+    forwarded_ids = []
     try:
         ordered_ids = sorted(set(message_ids))
-        forwarded_ids = []
-        for idx in range(0, len(ordered_ids), 100):
-            chunk = ordered_ids[idx:idx + 100]
-            forwarded = await context.bot.forward_messages(PRIVATE_CHANNEL_ID, chat_id, chunk)
-            forwarded_ids.extend(msg.message_id for msg in forwarded)
-
-        if user_id not in context.application.user_data:
-            context.application.user_data[user_id] = {}
-
-        user_data = context.application.user_data[user_id]
-        if 'session_message_ids' not in user_data: user_data['session_message_ids'] = []
-        if 'session_file_count' not in user_data: user_data['session_file_count'] = 0
-
-        user_data['session_message_ids'].extend(forwarded_ids)
-        user_data['session_file_count'] += len(forwarded_ids)
-
+        for idx in range(0, len(ordered_ids), 10):
+            chunk = ordered_ids[idx:idx + 10]
+            for attempt in range(3):
+                try:
+                    forwarded = await context.bot.forward_messages(
+                        PRIVATE_CHANNEL_ID, chat_id, chunk, read_timeout=60.0
+                    )
+                    forwarded_ids.extend(msg.message_id for msg in forwarded)
+                    break
+                except RetryAfter as exc:
+                    delay = exc.retry_after.total_seconds() if hasattr(exc.retry_after, 'total_seconds') else float(exc.retry_after)
+                    await asyncio.sleep(delay + 1.0)
+                except TimedOut:
+                    if attempt == 2:
+                        raise
+                    await asyncio.sleep(1.0)
     except Exception as e:
         logger.error(f"处理文件Job失败: {e}")
     finally:
+        if forwarded_ids:
+            if user_id not in context.application.user_data:
+                context.application.user_data[user_id] = {}
+            user_data = context.application.user_data[user_id]
+            user_data.setdefault('session_message_ids', []).extend(forwarded_ids)
+            user_data['session_file_count'] = len(user_data['session_message_ids'])
         if user_id in context.application.user_data:
             user_data = context.application.user_data[user_id]
             pending_jobs = max(0, user_data.get('pending_file_jobs', 1) - 1)
@@ -2825,6 +2950,9 @@ async def process_and_collect_files_job(context: ContextTypes.DEFAULT_TYPE) -> N
 @require_group_membership
 async def file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat.type != ChatType.PRIVATE: return
+    if not is_admin(update.effective_user.id if update.effective_user else None):
+        await update.message.reply_text("🚫 仅管理员支持上传文件。", protect_content=await is_content_protected())
+        return
     if context.user_data.get('state') != 'awaiting_file':
         await update.message.reply_text("请先发送 1 开启上传模式。", protect_content=await is_content_protected())
         return
@@ -2839,19 +2967,6 @@ async def file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if is_new_batch:
         context.user_data['pending_file_jobs'] = context.user_data.get('pending_file_jobs', 0) + 1
 
-    now = time.monotonic()
-    last_ack = context.user_data.get('last_upload_ack', 0.0)
-    if now - last_ack >= 3.0:
-        context.user_data['last_upload_ack'] = now
-        try:
-            await update.message.reply_text(
-                "📥 已收到文件，继续发送或点击「✅ 完成上传」。",
-                do_quote=True,
-                protect_content=await is_content_protected(),
-            )
-        except Exception:
-            pass
-
     for job in context.job_queue.get_jobs_by_name(job_name):
         job.schedule_removal()
 
@@ -2861,6 +2976,17 @@ async def file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         data=[user.id, update.effective_chat.id, batch_context['message_ids']],
         name=job_name,
     )
+
+    received_count = context.user_data.get('session_received_count', 0) + 1
+    context.user_data['session_received_count'] = received_count
+    try:
+        await update.message.reply_text(
+            f"📥 已收到第 {received_count} 个文件",
+            do_quote=True,
+            protect_content=await is_content_protected(),
+        )
+    except Exception:
+        pass
 
 def normalize_keyword(value: str) -> str:
     return unicodedata.normalize("NFKC", value).strip().casefold()
@@ -2994,7 +3120,7 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     bot_username = context.bot_data.get('bot_username', '')
     user_text = update.message.text.strip()
-    if user_text == "1" and context.user_data.get('state') != 'awaiting_file':
+    if user_text == "1" and is_admin(update.effective_user.id) and context.user_data.get('state') != 'awaiting_file':
         await button_handler(update, context)
         return
     if user_text in (MENU_RECOMMEND_TEXT, "推荐"):

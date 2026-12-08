@@ -62,9 +62,33 @@ class PerformanceOptimizationTests(unittest.IsolatedAsyncioTestCase):
             bot_data={"mg1": {"message_ids": [105, 102, 104, 102]}},
         )
         await bot.process_and_collect_files_job(context)
-        forward_mock.assert_awaited_once_with(bot.PRIVATE_CHANNEL_ID, 10, [102, 104, 105])
+        forward_mock.assert_awaited_once_with(bot.PRIVATE_CHANNEL_ID, 10, [102, 104, 105], read_timeout=60.0)
         self.assertEqual(user_data[10]["session_message_ids"], [901, 902, 903])
         self.assertEqual(user_data[10]["session_file_count"], 3)
+
+    async def test_process_and_collect_files_job_chunks_by_10_for_large_uploads(self):
+        ids = list(range(1, 26))  # 25 files -> chunks of 10, 10, 5
+        forward_mock = AsyncMock(side_effect=[
+            [SimpleNamespace(message_id=1000 + i) for i in range(1, 11)],
+            [SimpleNamespace(message_id=1000 + i) for i in range(11, 21)],
+            [SimpleNamespace(message_id=1000 + i) for i in range(21, 26)],
+        ])
+        user_data = {10: {"pending_file_jobs": 1, "is_processing": True}}
+        context = SimpleNamespace(
+            job=SimpleNamespace(data=[10, 10, ids], name="upload_batch:10"),
+            bot=SimpleNamespace(forward_messages=forward_mock),
+            application=SimpleNamespace(user_data=user_data),
+            bot_data={"upload_batch:10": {"message_ids": ids}},
+        )
+        await bot.process_and_collect_files_job(context)
+        self.assertEqual(forward_mock.await_count, 3)
+        self.assertEqual(len(user_data[10]["session_message_ids"]), 25)
+        self.assertEqual(user_data[10]["session_file_count"], 25)
+
+    async def test_capture_broadcast_message_handles_none_user_data(self):
+        update = SimpleNamespace(effective_user=None, effective_message=None)
+        context = SimpleNamespace(user_data=None)
+        await bot.capture_broadcast_message(update, context)
 
 
 if __name__ == "__main__":
