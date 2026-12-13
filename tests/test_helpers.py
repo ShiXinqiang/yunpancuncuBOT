@@ -49,6 +49,20 @@ class AdvertisementTests(unittest.TestCase):
         )
         self.assertTrue(all(len(value.encode("utf-8")) <= 64 for value in callback_values))
 
+    def test_parse_ad_buttons_supports_three_in_one_row_and_flexible_separators(self):
+        rows = bot.parse_ad_buttons(
+            "按钮1 - t.me/a && 按钮2 - t.me/b && 按钮3 - https://example.com/x-y?a=1&b=2\n"
+            "按钮4-t.me/d | 按钮5 - t.me/e | 按钮6 - popup:测试弹窗"
+        )
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(rows[0]), 3)
+        self.assertEqual([b["text"] for b in rows[0]], ["按钮1", "按钮2", "按钮3"])
+        self.assertEqual(rows[0][2]["url"], "https://example.com/x-y?a=1&b=2")
+        self.assertEqual(len(rows[1]), 3)
+        self.assertEqual([b["text"] for b in rows[1]], ["按钮4", "按钮5", "按钮6"])
+        self.assertEqual(rows[1][0]["url"], "https://t.me/d")
+        self.assertEqual(rows[1][2]["popup"], "测试弹窗")
+
 
 class PaginationTests(unittest.TestCase):
     def test_share_pagination_keeps_share_id(self):

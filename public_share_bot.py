@@ -400,10 +400,14 @@ def parse_ad_buttons(value):
         if not line.strip():
             continue
         row = []
-        for item in line.split("&&"):
-            parts = item.strip().split(" - ", 1)
+        raw_items = [part.strip() for part in re.split(r"\s*(?:&&|\|)\s*", line.strip()) if part.strip()]
+        for item in raw_items:
+            parts = item.split(" - ", 1)
             if len(parts) != 2:
-                raise ValueError(f"第 {line_number} 行格式错误，请使用：按钮文字 - 链接")
+                match = re.match(r"^(.*?)\s*-\s*((?:https?://|tg://|t\.me/|telegram\.me/|popup:).+)$", item)
+                if not match:
+                    raise ValueError(f"第 {line_number} 行格式错误，请使用：按钮文字 - 链接")
+                parts = [match.group(1), match.group(2)]
             label, target = (part.strip() for part in parts)
             style = None
             colors = {"红色": "danger", "绿色": "success", "蓝色": "primary", "默认": None}
@@ -2432,8 +2436,11 @@ async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
             "buttons": (
                 "请发送完整按钮布局，每次保存会替换原布局：\n\n"
                 "单个：\n按钮文字 - t.me/LinkExample\n\n"
-                "同一行多个：\n按钮一 - t.me/LinkExample && 按钮二 - https://example.com\n\n"
-                "多行：每行填写一组按钮。\n"
+                "同一行多个（用 && 或 | 分隔，例如一行 3 个）：\n"
+                "按钮一 - t.me/a && 按钮二 - t.me/b && 按钮三 - t.me/c\n"
+                "或：\n"
+                "按钮一 - t.me/a | 按钮二 - t.me/b | 按钮三 - t.me/c\n\n"
+                "多行：换行即可，每行填写一组按钮。\n"
                 "弹窗：\n按钮文字 - popup:弹窗文本\n\n"
                 "颜色无需输入：保存后返回广告位，点击「🎨 点选按钮颜色」即可。\n\n"
                 "最多 20 行、每行 8 个、共 40 个按钮；弹窗最多 200 字符。\n"
