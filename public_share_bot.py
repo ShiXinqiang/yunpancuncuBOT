@@ -711,7 +711,7 @@ async def send_membership_prompt(
     retry_url = f"https://t.me/{bot_username}"
     if target_share_id:
         retry_url += f"?start={target_share_id}"
-    external_bot_link = "https://t.me/jisou?start=a_849529159"
+    external_bot_link = "https://t.me/kuai?start=a_3MM8X59"
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("🚀 启动机器人", url=external_bot_link)],
         [InlineKeyboardButton("👉 点击这里加入群组", url=GROUP_INVITE_LINK)],
