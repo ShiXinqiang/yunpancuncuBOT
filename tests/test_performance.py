@@ -90,6 +90,24 @@ class PerformanceOptimizationTests(unittest.IsolatedAsyncioTestCase):
         context = SimpleNamespace(user_data=None)
         await bot.capture_broadcast_message(update, context)
 
+    async def test_admin_bypasses_group_membership_decorator(self):
+        called = AsyncMock(return_value="ok")
+        wrapped = bot.require_group_membership(called)
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(type=bot.ChatType.PRIVATE),
+            effective_user=SimpleNamespace(id=100),
+        )
+        context = SimpleNamespace()
+        with (
+            patch.object(bot, "is_admin", return_value=True),
+            patch.object(bot, "membership_enforced", AsyncMock(return_value=True)),
+            patch.object(bot, "is_user_in_group", AsyncMock(return_value=False)) as check_group,
+        ):
+            res = await wrapped(update, context)
+        self.assertEqual(res, "ok")
+        check_group.assert_not_awaited()
+        called.assert_awaited_once()
+
 
 if __name__ == "__main__":
     unittest.main()

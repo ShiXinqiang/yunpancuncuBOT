@@ -51,6 +51,23 @@ class MainReplyKeyboardTests(unittest.TestCase):
         upload_fn.assert_not_awaited()
         search_fn.assert_awaited_once_with(update, context, "1")
 
+    def test_sending_share_id_suffix_directly_opens_resource(self):
+        import asyncio
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(type=bot.ChatType.PRIVATE),
+            effective_user=SimpleNamespace(id=99),
+            message=SimpleNamespace(text="0482"),
+        )
+        context = SimpleNamespace(user_data={}, bot_data={"bot_username": "testbot"})
+        with (
+            patch.object(bot, "process_ad_admin_input", AsyncMock(return_value=False)),
+            patch.object(bot, "execute_db", AsyncMock(return_value=(1,))),
+            patch.object(bot, "start", AsyncMock()) as start_fn,
+        ):
+            asyncio.run(bot.text_message_handler(update, context))
+        self.assertEqual(context.args, ["0482"])
+        start_fn.assert_awaited_once_with(update, context)
+
 
 class ResourceControlPanelTests(unittest.TestCase):
     def test_control_panel_layout_and_buttons(self):

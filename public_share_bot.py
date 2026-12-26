@@ -86,6 +86,8 @@ TRACK_USER_CACHE_MAX_SIZE = 20000
 _settings_cache: dict[str, Tuple[float, Optional[str]]] = {}
 _ad_cache: dict[str, Tuple[float, Optional[Tuple]]] = {}
 _tracked_users_cache: dict[int, Tuple[float, Optional[str], Optional[str]]] = {}
+_membership_cache: dict[int, float] = {}
+MEMBERSHIP_CACHE_TTL_SECONDS = 120.0
 
 
 def invalidate_setting_cache(key: Optional[str] = None) -> None:
@@ -106,6 +108,7 @@ def clear_runtime_caches() -> None:
     _settings_cache.clear()
     _ad_cache.clear()
     _tracked_users_cache.clear()
+    _membership_cache.clear()
 
 
 def parse_admin_ids(raw_value: str) -> set[int]:
@@ -687,9 +690,21 @@ async def membership_enforced() -> bool:
 
 # --- 检查用户是否在指定群组 ---
 async def is_user_in_group(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    if is_admin(user_id):
+        return True
+    now = time.monotonic()
+    if db_pool is not None:
+        cached_at = _membership_cache.get(user_id)
+        if cached_at and now - cached_at < MEMBERSHIP_CACHE_TTL_SECONDS:
+            return True
     try:
         member = await context.bot.get_chat_member(chat_id=REQUIRED_GROUP_ID, user_id=user_id)
-        return member.status not in [ChatMemberStatus.LEFT, ChatMemberStatus.BANNED]
+        in_group = member.status not in [ChatMemberStatus.LEFT, ChatMemberStatus.BANNED]
+        if in_group and db_pool is not None:
+            if len(_membership_cache) >= TRACK_USER_CACHE_MAX_SIZE:
+                _membership_cache.clear()
+            _membership_cache[user_id] = now
+        return in_group
     except Exception as e:
         logger.error(f"无法检查用户 {user_id} 的成员资格: {e}")
         return False
@@ -736,6 +751,8 @@ def require_group_membership(func):
         if not update.effective_user:
             return
         user_id = update.effective_user.id
+        if is_admin(user_id):
+            return await func(update, context, *args, **kwargs)
         if not await membership_enforced():
             return await func(update, context, *args, **kwargs)
         if await is_user_in_group(user_id, context):
@@ -2811,6 +2828,40 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     keyboard = ReplyKeyboardMarkup([[KeyboardButton(text=FINISH_UPLOAD_BUTTON_TEXT)]], resize_keyboard=True, one_time_keyboard=False)
     await update.message.reply_text("好的，请发送文件或相册。\n发送完毕后，点击“完成上传”生成链接。", reply_markup=keyboard, protect_content=await is_content_protected())
 
+async def generate_unique_share_id() -> str:
+    """生成不重复的四位纯数字分享后缀（0000–9999），极端满额时自动回退五位数字。"""
+    for _ in range(50):
+        candidate = f"{secrets.randbelow(10000):04d}"
+        exists = await execute_db(
+            "SELECT 1 FROM files WHERE share_id = %s",
+            (candidate,),
+            fetch_one=True,
+        )
+        if not exists:
+            return candidate
+    row = await execute_db(
+        """
+        SELECT LPAD(n::text, 4, '0')
+        FROM generate_series(0, 9999) AS n
+        WHERE NOT EXISTS (SELECT 1 FROM files WHERE share_id = LPAD(n::text, 4, '0'))
+        ORDER BY RANDOM()
+        LIMIT 1
+        """,
+        fetch_one=True,
+    )
+    if row:
+        return row[0]
+    while True:
+        candidate = str(secrets.randbelow(90000) + 10000)
+        exists = await execute_db(
+            "SELECT 1 FROM files WHERE share_id = %s",
+            (candidate,),
+            fetch_one=True,
+        )
+        if not exists:
+            return candidate
+
+
 async def _send_upload_log(bot, log_msg: str) -> None:
     try:
         await bot.send_message(
@@ -2856,18 +2907,26 @@ async def finish_upload_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
     if session_message_ids:
         try:
-            share_id = secrets.token_urlsafe(8)
             bot_username = context.bot_data.get('bot_username')
-            final_link = f"https://t.me/{bot_username}?start={share_id}"
             ids_str = ",".join(map(str, session_message_ids))
-            caption = f"资源 {share_id[:6]}"
             file_type = "合集"
-
-            await execute_db(
-                "INSERT INTO files (share_id, message_id, uploader_id, file_caption, file_type) VALUES (%s, %s, %s, %s, %s)",
-                (share_id, ids_str, user_id, caption, file_type),
-                commit=True
-            )
+            share_id = None
+            for _ in range(5):
+                candidate = await generate_unique_share_id()
+                caption = f"资源 {candidate}"
+                try:
+                    await execute_db(
+                        "INSERT INTO files (share_id, message_id, uploader_id, file_caption, file_type) VALUES (%s, %s, %s, %s, %s)",
+                        (candidate, ids_str, user_id, caption, file_type),
+                        commit=True,
+                    )
+                    share_id = candidate
+                    break
+                except psycopg2.errors.UniqueViolation:
+                    continue
+            if not share_id:
+                raise RuntimeError("无法分配唯一的四位分享编号")
+            final_link = f"https://t.me/{bot_username}?start={share_id}"
             schedule_live_dashboard_refresh(context)
 
             ad = await get_ad("upload_done")
@@ -3154,6 +3213,16 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     elif context.user_data.get('state') == 'awaiting_file':
         await update.message.reply_text("请发送文件，或者点击“完成上传”。", protect_content=await is_content_protected())
     else:
+        if re.fullmatch(r"[A-Za-z0-9_-]{4,32}", user_text):
+            exists = await execute_db(
+                "SELECT 1 FROM files WHERE share_id = %s",
+                (user_text,),
+                fetch_one=True,
+            )
+            if exists:
+                context.args = [user_text]
+                await start(update, context)
+                return
         await show_search_results(update, context, user_text)
 
 # --- ★★★ 必须添加：初始化后回调 ★★★ ---

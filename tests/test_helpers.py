@@ -13,6 +13,18 @@ class ConfigurationTests(unittest.TestCase):
             bot.parse_admin_ids("123,username")
 
 
+class ShareIdGenerationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_generate_unique_share_id_returns_4_digits_and_retries_collision(self):
+        with (
+            patch.object(bot.secrets, "randbelow", side_effect=[42, 7]),
+            patch.object(bot, "execute_db", AsyncMock(side_effect=[(1,), None])) as db,
+        ):
+            share_id = await bot.generate_unique_share_id()
+        self.assertEqual(share_id, "0007")
+        self.assertRegex(share_id, r"^\d{4}$")
+        self.assertEqual(db.await_count, 2)
+
+
 class AdvertisementTests(unittest.TestCase):
     def test_ad_url_allowlist(self):
         self.assertTrue(bot.is_valid_ad_url("https://t.me/example"))
